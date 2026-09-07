@@ -8,6 +8,13 @@ tools that survey the room and solve the pose.
 Built for the **IdeenExpo 2026** exhibition (tracking BILBO robots on a 3 × 3 m
 testbed), but the boards and firmware are independent of that application.
 
+The reason for choosing Lighthouse over camera mocap or UWB is that **the tracking runs on
+the agents, not in the infrastructure**: the base stations just broadcast light and never
+know who is listening, so each robot solves its own pose, and the only thing that has to be
+distributed to the fleet is where the base stations are. Adding the fiftieth robot costs one
+more tracker board and nothing else. See
+[Why this is a good fit for a multi-agent testbed](#why-this-is-a-good-fit-for-a-multi-agent-testbed).
+
 > ### Status: the front end works, **the pose estimation does not yet**
 >
 > **Working.** All five TS4231 sensors configure and capture. The Lighthouse V1
@@ -35,9 +42,10 @@ testbed), but the boards and firmware are independent of that application.
 A **Lighthouse base station** is not a camera. It does not see anything. It is a
 lighthouse in the literal sense: it sweeps light across the room on a fixed schedule,
 and each sensor works out **where it is** from **when** the light reached it. That
-inversion is the whole trick — it means the sensors can be dumb photodiodes, tracking
-cost scales with the number of sensors rather than with room size, and there is no
-image processing anywhere.
+inversion is the whole trick. It means the sensors can be dumb photodiodes, there is no
+image processing anywhere, and — most importantly for a robot fleet — **every agent works
+out its own pose independently**, which is what makes the approach scale
+([why that matters](#why-this-is-a-good-fit-for-a-multi-agent-testbed)).
 
 ![How Lighthouse works](documentation/images/lighthouse-principle.svg)
 
@@ -96,6 +104,66 @@ together, a **6-DoF pose**.
 This only works if you know **where the base stations are**. That is the *survey*, and
 measuring it is a separate job from tracking — see
 [PC software](#pc-software-software).
+
+### Why this is a good fit for a multi-agent testbed
+
+This is the property that makes Lighthouse worth the effort, and it falls straight out of
+the inversion above: **all the tracking work happens on the nodes, not in the
+infrastructure.**
+
+A base station is a dumb broadcaster. It sweeps light on a fixed schedule and has no idea
+whether anything is listening — no return link, no association step, no per-agent state.
+It behaves identically with one robot in the room or with fifty.
+
+For a fleet of robots that buys you properties that are hard to get any other way:
+
+- **Adding a robot costs one tracker board.** No extra base stations, no re-survey, no
+  reconfiguration of anything already running. Room infrastructure is a fixed cost — two
+  base stations — independent of fleet size.
+- **No central bottleneck and no shared failure mode.** Each node computes its own pose
+  from light it sees directly. Nothing solves N agents centrally, no bandwidth grows with
+  the fleet, and a node that crashes or leaves is invisible to the others.
+- **The loop can close on the robot.** Measurement, solve and controller all live on the
+  agent; nothing has to round-trip through a host to close a control loop.
+- **Occlusion is per-node and graceful.** A robot that loses line of sight degrades by
+  itself. In a camera system, occlusion is a property of the *camera's* view, so one robot
+  standing in the wrong place can degrade tracking for whatever is behind it.
+
+Roughly how the usual options compare for a testbed this size:
+
+| | Lighthouse | Camera mocap (Vicon / OptiTrack) | UWB (e.g. Qorvo) |
+|---|---|---|---|
+| Pose computed | **on each node** | on a central server | mixed; ranging needs a protocol |
+| Cost of one more agent | one tracker board | more markers, possibly more cameras | one tag, plus radio airtime |
+| Scales with fleet size | natively | server load and bandwidth grow | airtime is shared and finite |
+| Agent → infrastructure link | **none** (receive only) | none, but the server sees all | yes, two-way ranging |
+| Typical accuracy | millimetres | sub-millimetre | ~10 cm |
+| Infrastructure cost | two base stations | many cameras + server | several anchors |
+
+### What a node has to be told
+
+Almost nothing — and that is the point. Two pieces of information, only one of which
+anybody has to distribute:
+
+1. **Where the base stations are**, in testbed coordinates — the *survey*. This is a
+   property of the **room, not the robot**, so it is identical for every agent and **one
+   UDP broadcast configures the whole fleet**. Moving a base station means re-surveying
+   once and re-broadcasting once, not visiting every robot.
+2. **Each base station's factory calibration** — and this one arrives *by itself*. Every
+   base continuously transmits its own serial number and calibration constants over the
+   air in the OOTX stream ([below](#ootx-the-base-station-tells-you-who-it-is)), so a node
+   learns them from the light with nobody configuring anything.
+
+So the only genuinely distributed state is a handful of numbers describing the room, sent
+once to everyone at the same time. A node that boots late simply picks up the next
+broadcast and joins.
+
+> **Caveat in the current implementation.** The firmware applies only the `phase` term on
+> chip and defers the full tilt/curve/gibbous correction to the PC, where it is read from
+> a **hardcoded per-serial table** (`CALIB` in `tracker_solver.py`). That is a step away
+> from the ideal above — it reintroduces per-installation state that OOTX was already
+> delivering for free. Moving that correction back on chip would make each node fully
+> self-contained apart from the survey. See [Known gaps](#known-gaps).
 
 ### OOTX: the base station tells you who it is
 
