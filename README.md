@@ -8,21 +8,156 @@ tools that survey the room and solve the pose.
 Built for the **IdeenExpo 2026** exhibition (tracking BILBO robots on a 3 × 3 m
 testbed), but the boards and firmware are independent of that application.
 
-> **Status.** End-to-end works: all sensors configure and capture, both base stations
-> are identified by their OOTX serial and factory-calibrated, per-diode bearings are
-> streamed to the PC at ~20 Hz, and `software/tracker_solver.py` triangulates them into
-> a live pose. The `bilbo_lighthouse_tracker_v1` board is the reference target for the
-> firmware; the larger `_top` board is laid out but its firmware pin map is not yet
-> written. See [Known gaps](#known-gaps).
+> ### Status: the front end works, **the pose estimation does not yet**
+>
+> **Working.** All five TS4231 sensors configure and capture. The Lighthouse V1
+> sync/sweep protocol decodes. Both base stations are identified by their OOTX serial
+> and their factory calibration is parsed — and those OOTX frames pass CRC32, which is
+> strong evidence that the pulse decoding and the axis/data/skip bit assignment are
+> right. Calibrated per-diode bearings stream to the PC at ~20 Hz.
+>
+> **Not working.** `software/tracker_solver.py` produces a pose, but it is **not correct
+> or stable enough to use**. Because the decode layer is CRC-verified, the fault is
+> almost certainly downstream of it — in the angle→ray convention, the base-station
+> survey, or the body-frame definition. The concrete suspects are listed under
+> [Known gaps](#known-gaps); that is the place to start work.
+>
+> The `bilbo_lighthouse_tracker_v1` board is the reference target for the firmware; the
+> larger `_top` board is laid out but has no firmware yet.
 
 ---
 
-## How it works
+## Lighthouse in five minutes
+
+*New to this? Start here. If you already know how Lighthouse works, skip to
+[How this project works](#how-this-project-works).*
+
+A **Lighthouse base station** is not a camera. It does not see anything. It is a
+lighthouse in the literal sense: it sweeps light across the room on a fixed schedule,
+and each sensor works out **where it is** from **when** the light reached it. That
+inversion is the whole trick — it means the sensors can be dumb photodiodes, tracking
+cost scales with the number of sensors rather than with room size, and there is no
+image processing anywhere.
+
+![How Lighthouse works](documentation/images/lighthouse-principle.svg)
+
+### What the base station emits
+
+A V1 base station contains an **omnidirectional infrared flash** and **two spinning
+drums**, each throwing a flat line-laser plane. The drums spin at **60 Hz**, one sweeping
+horizontally, one vertically. Every cycle it emits:
+
+1. a **sync flash** that the whole room sees at once, then
+2. one **laser plane** sweeping across the room.
+
+A photodiode therefore sees two pulses per cycle, and the gap between them is what
+carries the information:
+
+```
+one cycle, as seen by ONE photodiode
+
+     sync flash                        laser plane crosses THIS diode
+     (whole room, at once)             (a few µs of light)
+         ┌────┐                                  ┌┐
+ ────────┘    └──────────────────────────────────┘└──────────────►  t
+         │                                       │
+         │◄──────────────── dt ─────────────────►│
+      t_sync                                 t_sweep
+
+ dt is the angle.   angle_rad = (dt − 4000 µs) × 2π × 60 rev/s
+                                      ▲
+                     on-axis (0°) sweep arrives ≈ 4 ms after the sync
+
+ the sync pulse WIDTH carries 3 bits:   code = skip·4 + data·2 + axis
+    axis   which drum swept this cycle (they alternate)
+    data   one bit of the OOTX frame (see below)
+    skip   this base sits out this cycle, so two bases can share a room
+```
+
+Sweep a plane past a point and time it, and you have learned **one angle** to that point.
+Do it with both drums and you have **two angles** — which together are a **ray** pointing
+from the base station out into the room. You still do not know how far along that ray the
+sensor is.
+
+### From angles to a pose
+
+That is what the **second base station** is for. Two bases each give a ray to the same
+photodiode; the rays intersect, and the intersection is the diode's **3D position**. (In
+practice the rays never meet exactly, so you take the closest point between them and use
+the leftover gap as a quality measure — small gap, good measurement.)
+
+One diode gives you position. To also get **orientation** you need several diodes at
+*known* positions on the board: triangulate each one, then find the rigid rotation and
+translation that best maps the known board layout onto the triangulated points. That is a
+[Kabsch fit](https://en.wikipedia.org/wiki/Kabsch_algorithm), and it is what
+`software/tracker_solver.py` does. Position from diodes, orientation from their pattern —
+together, a **6-DoF pose**.
+
+This only works if you know **where the base stations are**. That is the *survey*, and
+measuring it is a separate job from tracking — see
+[PC software](#pc-software-software).
+
+### OOTX: the base station tells you who it is
+
+Each base also transmits a slow data stream by modulating **one bit into every sync
+pulse** — the `data` bit above. Collect enough cycles and you recover a 33-byte
+**OOTX frame**, CRC32-protected, containing the base's **serial number** and its
+**factory calibration** (each drum is slightly imperfect: `phase`, `tilt`, `curve`,
+`gibphase`, `gibmag`). At ~120 sync pulses per second a full frame takes a couple of
+seconds to arrive.
+
+Two things follow, and both matter in this repo:
+
+- The serial is the **only reliable identity** a base has. Do not identify bases by which
+  sync arrives first — a base seen *alone* is always "first", so the labels flip depending
+  on which way the tracker faces.
+- Without applying the factory calibration, angles are off by enough to wreck a pose.
+  Getting a CRC-valid OOTX frame is the first real milestone when bringing a tracker up.
+
+### V1 vs V2
+
+This project is **V1 only**. V2 base stations replaced the sync flash with a single
+rotor whose beam is modulated, so the timing scheme and the decoding are different. V1
+hardware is cheap second-hand and much easier to decode, which is why it is used here.
+Do not mix V1 and V2 base stations.
+
+### Where to read more
+
+| Link | Why it is worth your time |
+|---|---|
+| [nairol/LighthouseRedox](https://github.com/nairol/LighthouseRedox) | The reverse-engineering notes everyone else builds on. Start with [Light Emissions](https://github.com/nairol/LighthouseRedox/blob/master/docs/Light%20Emissions.md) and [Base Station](https://github.com/nairol/LighthouseRedox/blob/master/docs/Base%20Station.md) — the OOTX layout in our `base_station.h` comes from here. |
+| [Trammell Hudson — Lighthouse](https://trmm.net/Lighthouse/) | Short, readable explainer with scope traces of the actual pulses. Good second read. |
+| [ashtuchkin/vive-diy-position-sensor](https://github.com/ashtuchkin/vive-diy-position-sensor) | The best-documented DIY V1 sensor (Teensy). Its write-up explains the timing far better than most papers. |
+| [cntools/libsurvive](https://github.com/cntools/libsurvive) | The serious open-source implementation — full solver, V1 + V2, calibration models. We use it as the survey backend, and our PC-side angle calibration follows its model. Also see its [wiki](https://github.com/cntools/libsurvive/wiki). |
+| [HiveTracker](https://github.com/HiveTracker/firmware) ([site](https://hivetracker.github.io/)) | A tiny open-hardware Lighthouse tracker on nRF52 + TS4231. Architecturally the closest cousin to this project. |
+| [cnlohr/esptracker](https://github.com/cnlohr/esptracker) | ESP-based tracker using the same TS4231 front end. |
+| [guruthree/lighthouse1](https://github.com/guruthree/lighthouse1) | Focused specifically on V1 base station decoding. |
+| [TheEpicDolphin/stm32-vive-position-sensor](https://github.com/TheEpicDolphin/stm32-vive-position-sensor) | Another STM32 take on the same problem. |
+| [Triad Semiconductor TS4231](https://www.triadsemi.com/product/ts4231/) ([Arduino library](https://github.com/TriadSemi/TS4231)) | The receiver chip itself. Our bring-up handshake is a port of their reference library; the datasheet is in `material/datasheets/`. |
+
+### The three things that will cost you a day each
+
+Learn these now rather than by debugging:
+
+1. **A TS4231 cannot be configured until it has seen light.** With no base powered, the
+   config handshake simply never succeeds. Failures at startup are normal and the driver
+   retries — see the protocol notes under [Firmware](#firmware).
+2. **The bases must be optically synced** (they must see each other) or cable-synced. Two
+   bases both set to mode `A` will not decode. Use modes `b` and `c`.
+3. **Sign and axis conventions are where the time goes.** Every stage — the sweep angle's
+   sign, which way a base's optical axis points, which base is "A" — is a convention that
+   two pieces of code can disagree about while both look correct. This is exactly where
+   this project is currently stuck; see [Known gaps](#known-gaps).
+
+---
+
+## How this project works
 
 Pose solving happens **on the PC**, libsurvive/hivetracker style. The tracker only
 decodes and streams angles — that is a deliberate change from an earlier on-chip PnP
 solver, which diverged because the photodiodes are coplanar (see
-[Coplanarity](#coplanarity-the-one-real-design-limitation)).
+[Coplanarity](#coplanarity-the-one-real-design-limitation)). Everything up to and including
+the bearings works; the PC solve at the end of this chain is the part that is still wrong.
 
 ```
 Lighthouse V1 base stations (2×, optically synced)
@@ -364,7 +499,7 @@ pip install pysurvive                      # the recommended backend
 | File | What it is |
 |---|---|
 | `calibration_app.py` | **Main tool.** Browser app (stdlib `http.server` + SSE, no npm) on :8555 — live 3D + plane views of every device, interactive testbed calibration, *Save to config*, and **Publish** to broadcast the survey. |
-| `tracker_solver.py` | **The solver.** Hears the survey (:8051) and the bearings (:8052), triangulates each diode from the two bases, Kabsch-fits the known sensor cross → full pose, serves a live 3D view on :8556, optionally broadcasts `vive-tracker-pose/1`. |
+| `tracker_solver.py` | **The solver — currently the broken link.** Hears the survey (:8051) and the bearings (:8052), triangulates each diode from the two bases, Kabsch-fits the known sensor cross → full pose, serves a live 3D view on :8556, optionally broadcasts `vive-tracker-pose/1`. Runs, but the pose is not yet trustworthy — see [Known gaps](#known-gaps). |
 | `core.py` | Shared geometry, config loading, network payload format (pure numpy). |
 | `sources.py` | The two backends behind one interface (`OpenVRSource` / `LibsurviveSource`). |
 | `discover.py` | List devices and ids. **Run this first.** |
@@ -416,20 +551,59 @@ libsurvive **caches the lighthouse poses** in `$XDG_CONFIG_HOME/libsurvive/` and
 4. **Check the ESP32.** Open `http://tracker.local/`; the survey should show as fresh, and the
    RGB LED should go green once 3+ diodes see both bases.
 5. **Run the solver.** `python software/tracker_solver.py`, open `http://<host>:8556`.
+   Steps 1–4 are known to work; **step 5 is where it currently falls over** — you will get a
+   pose, but do not trust it. See [Known gaps](#known-gaps).
 
-Two things to verify once, at first bring-up:
-
-- **A/B correspondence.** `SetWorldA` must carry the pose of the base the *firmware* calls A.
-  The firmware reports `baseA_id` in its `Status`; the host picks A/B by `base_A_name` /
-  `base_B_name` in `config.json` (default `LH0`/`LH1`). If they disagree, swap the two names.
-- **Angle convention.** `tracker_solver.py` searches 16 sign/swap conventions and keeps the
-  one whose rays actually meet. A pure smallest-gap search can lock onto a mirror solution at
-  some geometries, so put the tracker on a known point, set `LOCK_REF_POS` to it, note the
-  convention it prints, and hardcode that in `LOCK_CONV`.
+Steps 1–4 are also the right diagnostic ladder: each one has an unambiguous pass/fail signal
+(heartbeat, `BASE A id=…`, survey-fresh, RGB green), so if something is wrong you can tell
+*how far* the chain got before reaching the part that is still broken.
 
 ---
 
 ## Known gaps
+
+### The open problem: pose estimation is wrong
+
+Bearings arrive and the solver runs, but the pose it produces is not correct or stable
+enough to use. **This is the thing to work on.** Everything upstream of it is verified —
+OOTX frames pass CRC32, so the pulse decode and the axis/data/skip bit assignment are
+sound — which puts the fault in one of the convention or survey stages below. They are
+listed roughly in the order worth checking, and they are not mutually exclusive.
+
+1. **Angle→ray convention.** `tracker_solver.py` searches 16 sign/swap conventions
+   (`CONVS`) and keeps the one whose two rays come closest to meeting. A pure
+   smallest-gap search **can lock onto a mirror solution** at some geometries, and a wrong
+   lock looks plausible — small residual, wrong place. `LOCK_CONV` is currently hardcoded
+   to `((-1,-1,-1,False), "B-A")` from an earlier run. Re-derive it: put the tracker on a
+   known testbed point, set `LOCK_REF_POS` to that point, and let it pick the convention
+   that lands there rather than the one with the smallest gap.
+2. **Base-station survey.** The whole solve is rigid to the base poses. If
+   `tracker_mount_in_testbed` in `config.json` or the libsurvive lighthouse cache is
+   stale — in particular if a base was **physically moved** without a forced recalibrate —
+   every pose is wrong in a way that looks like a solver bug. Re-run the calibration app
+   and force a libsurvive recalibrate before blaming the maths.
+3. **Base axis convention.** The firmware models a base as looking down **+Z**;
+   libsurvive's lighthouse frame looks down **−Z**. `network.base_axis_fix_quat` in
+   `viz_config.yaml` exists to bridge this and is currently **identity** — with a comment
+   saying the PC solver handles it instead. Confirm that is actually true end to end, and
+   that the fix is not being applied twice or not at all.
+4. **A/B correspondence.** `SetWorldA` must carry the pose of the base the firmware calls
+   A. The firmware reports `baseA_id` in `Status`; the host picks A/B by `base_A_name` /
+   `base_B_name` in `config.json`. If those disagree, the two rays are swapped and the
+   intersection is meaningless. One-time static check.
+5. **Body-frame yaw, 90°.** See the next item — this one biases orientation rather than
+   position, so it will not explain a bad position fix, but it will corrupt the Kabsch
+   orientation.
+6. **Gen-1 angle calibration.** `CALIB` in `tracker_solver.py` is hardcoded per OOTX
+   serial, copied from a libsurvive config on `rivendell`. If the base stations in use are
+   not those two serials (`3926800841`, `4188990644`), the calibration silently does not
+   apply. `MEAS_SIGN` is likewise a guess that flips the sweep-angle sign.
+
+A useful bisection: `software/solve_from_angles.py` triangulates from the same streams but
+prints the per-diode breakdown and the convention search, so you can see *which* stage goes
+wrong rather than only that the final pose is bad.
+
+### Other gaps
 
 - **The `_top` board has no firmware.** Its sensor pin map differs from v1 (8 channels across
   TIM1/TIM2/TIM5, different D pins, LED on PC15) and `firmware.cpp` hardcodes the v1 map.
@@ -451,8 +625,10 @@ Two things to verify once, at first bring-up:
   `uartCommOnIrq(&huart6)` in `Core/Src/stm32f4xx_it.c`.
 - **WiFi credentials are hardcoded** at the top of `tracker_esp32.ino` and will be committed with
   this repo. Move them to a gitignored header before this goes anywhere public.
-- **The sensor arrays are coplanar.** See [above](#coplanarity-the-one-real-design-limitation);
-  the next board revision should break the plane.
+- **The sensor arrays are coplanar.** See
+  [above](#coplanarity-the-one-real-design-limitation). This is why the on-chip PnP was
+  abandoned, and it is why orientation is the weakest part of the current fit even once the
+  position is right — the next board revision should break the plane.
 
 ---
 

@@ -21,6 +21,16 @@ software/                     PC survey + calibration + solver (Python)
 material/datasheets/          TS4231 and Vive datasheets
 ```
 
+## Current state
+
+The decode chain works and is CRC-verified; **the pose estimation does not**.
+`software/tracker_solver.py` runs and emits a pose, but it is not correct or stable. Treat
+any pose number from this system as untrustworthy until that is fixed. The suspects (angle
+convention lock, stale survey, base axis convention, A/B correspondence, 90° body-frame
+yaw, hardcoded per-serial `CALIB`) are enumerated under "Known gaps" in `README.md` — read
+that before touching the solver, and do not "fix" the firmware decode to chase a symptom
+that lives downstream of it.
+
 ## The one architectural fact to hold onto
 
 **Pose solving happens on the PC, not on the tracker.** The STM32 decodes and streams

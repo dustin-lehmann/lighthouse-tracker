@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 430" width="900" height="430" role="img" aria-label="Two Lighthouse base stations each measure two angles to a photodiode; the two rays intersect at its 3D position.">
+  <rect x="0" y="0" width="900" height="430" rx="10" fill="#fbfbf9" stroke="#d8dee4"/>
+  <g font-family="ui-sans-serif,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif">
+
+    <text x="450" y="34" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">Lighthouse V1: each base station measures two angles, two bases fix a point</text>
+
+    <!-- floor -->
+    <line x1="40" y1="355" x2="860" y2="355" stroke="#c2cbd3" stroke-width="2"/>
+    <text x="52" y="374" font-size="12" fill="#8b949e">floor</text>
+
+    <!-- base station A -->
+    <g>
+      <line x1="110" y1="300" x2="300" y2="293.4" stroke="#b9cbdb" stroke-width="1.5"/>
+      <line x1="110" y1="300" x2="297.1" y2="267.0" stroke="#b9cbdb" stroke-width="1.5"/>
+      <line x1="110" y1="300" x2="290.7" y2="241.3" stroke="#b9cbdb" stroke-width="1.5"/>
+      <line x1="110" y1="300" x2="280.8" y2="216.7" stroke="#b9cbdb" stroke-width="1.5"/>
+      <line x1="110" y1="300" x2="267.5" y2="193.8" stroke="#b9cbdb" stroke-width="1.5"/>
+      <line x1="110" y1="300" x2="251.2" y2="172.9" stroke="#b9cbdb" stroke-width="1.5"/>
+      <text x="243" y="163" font-size="12" fill="#6b7785">rotating laser plane</text>
+
+      <line x1="110" y1="300" x2="255" y2="300" stroke="#9aa5b1" stroke-width="1.2" stroke-dasharray="4 4"/>
+      <path d="M 180 300 A 70 70 0 0 0 174.05 271.74" fill="none" stroke="#d1495b" stroke-width="2"/>
+      <text x="192" y="285" font-size="15" font-style="italic" fill="#d1495b">&#945;</text>
+
+      <line x1="110" y1="300" x2="450" y2="150" stroke="#d1495b" stroke-width="2.5"/>
+
+      <rect x="78" y="296" width="64" height="42" rx="6" fill="#2f6f9f"/>
+      <circle cx="110" cy="313" r="12" fill="#fbfbf9" opacity="0.9"/>
+      <circle cx="110" cy="313" r="6" fill="#2f6f9f"/>
+      <text x="110" y="399" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">base station A</text>
+    </g>
+
+    <!-- base station B -->
+    <g>
+      <line x1="790" y1="300" x2="600.1" y2="293.4" stroke="#b9cbdb" stroke-width="1.5"/>
+      <line x1="790" y1="300" x2="602.9" y2="267.0" stroke="#b9cbdb" stroke-width="1.5"/>
+      <line x1="790" y1="300" x2="609.3" y2="241.3" stroke="#b9cbdb" stroke-width="1.5"/>
+      <line x1="790" y1="300" x2="619.2" y2="216.7" stroke="#b9cbdb" stroke-width="1.5"/>
+      <line x1="790" y1="300" x2="632.5" y2="193.8" stroke="#b9cbdb" stroke-width="1.5"/>
+      <line x1="790" y1="300" x2="648.8" y2="172.9" stroke="#b9cbdb" stroke-width="1.5"/>
+
+      <line x1="790" y1="300" x2="645" y2="300" stroke="#9aa5b1" stroke-width="1.2" stroke-dasharray="4 4"/>
+      <path d="M 720 300 A 70 70 0 0 1 725.95 271.74" fill="none" stroke="#d1495b" stroke-width="2"/>
+      <text x="697" y="285" font-size="15" font-style="italic" fill="#d1495b">&#945;</text>
+
+      <line x1="790" y1="300" x2="450" y2="150" stroke="#d1495b" stroke-width="2.5"/>
+
+      <rect x="758" y="296" width="64" height="42" rx="6" fill="#2f6f9f"/>
+      <circle cx="790" cy="313" r="12" fill="#fbfbf9" opacity="0.9"/>
+      <circle cx="790" cy="313" r="6" fill="#2f6f9f"/>
+      <text x="790" y="399" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">base station B</text>
+    </g>
+
+    <!-- tracker -->
+    <g>
+      <rect x="398" y="128" width="104" height="44" rx="7" fill="#2a9d8f" stroke="#1f7d71" stroke-width="1.5"/>
+      <circle cx="450" cy="150" r="4.5" fill="#fbfbf9"/>
+      <circle cx="422" cy="150" r="4.5" fill="#fbfbf9"/>
+      <circle cx="478" cy="150" r="4.5" fill="#fbfbf9"/>
+      <circle cx="450" cy="137" r="4.5" fill="#fbfbf9"/>
+      <circle cx="450" cy="163" r="4.5" fill="#fbfbf9"/>
+      <text x="450" y="115" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2328">tracker</text>
+      <text x="450" y="98" text-anchor="middle" font-size="12" fill="#6b7785">5 photodiodes at known board positions</text>
+      <text x="450" y="192" text-anchor="middle" font-size="12" fill="#d1495b">the two rays meet here &#8594; 3D position of that diode</text>
+    </g>
+
+    <!-- side note -->
+    <text x="450" y="418" text-anchor="middle" font-size="12.5" fill="#57606a">Each base sweeps two planes (horizontal and vertical), so it yields two angles &#8594; one ray. Several diodes &#8594; full 6-DoF pose.</text>
+  </g>
+</svg>
