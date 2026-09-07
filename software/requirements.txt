@@ -1,0 +1,12 @@
+# Lighthouse survey tools. numpy is always required.
+numpy>=1.21
+pyyaml>=5.4       # YAML config (viz_config.yaml) for calibration_app.py + sources.py
+matplotlib>=3.4   # only for visualize.py
+
+# Pick ONE tracking backend:
+#   openvr backend (SteamVR):
+# openvr>=1.23          # pyopenvr; also needs SteamVR running + null-HMD driver
+#   libsurvive backend (no Steam, headless) -- recommended on the Linux testbed PC:
+# pysurvive>=1.1.23     # prebuilt wheels for linux/windows; else builds from source
+#                       # (apt: build-essential libusb-1.0-0-dev liblapacke-dev
+#                       #       libopenblas-dev zlib1g-dev cmake)

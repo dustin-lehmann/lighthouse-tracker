@@ -1,0 +1,4 @@
+(fp_lib_table
+	(version 7)
+	(lib (name "TS4231") (type "KiCad") (uri "${KIPRJMOD}/../bilbo_lighthouse_tracker_v1/lib/TS4231.pretty") (options "") (descr ""))
+)

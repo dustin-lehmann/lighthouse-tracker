@@ -1,0 +1,26 @@
+{
+  "backend": "libsurvive",
+
+  "base_A_name": "LH0",
+  "base_B_name": "LH1",
+  "tracker_name": "",
+  "libsurvive_args": [],
+
+  "tracker_mount_in_testbed": {
+    "_comment": "Reference tracker pose in testbed. Rotation = 180 deg about testbed Y (tracker +x->-x, +y->+y, +z->-z); verified empirically (floor tracker lands within 16 mm of its known position). Position measured at the tracker in the far-y corner.",
+    "quat_wxyz": [0.0, 0.0, 1.0, 0.0],
+    "pos_xyz": [-0.010, 2.884, 0.320]
+  },
+
+  "network": {
+    "host": "255.255.255.255",
+    "port": 8051,
+    "broadcast": true,
+    "rate_hz": 30.0
+  },
+
+  "survey": {
+    "num_samples": 500,
+    "sample_rate_hz": 120.0
+  }
+}

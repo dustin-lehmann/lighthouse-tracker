@@ -1,0 +1,19 @@
+# Visualizer / testbed configuration for calibration_app.py
+testbed:
+  size: [3.0, 3.0]      # testbed extent in metres (x, y)
+  origin: [0.0, 0.0]    # testbed-frame xy of the near (origin) corner
+grid: 0.5               # chessboard square size in metres
+
+# Where the calibrated base-station survey is broadcast (UDP/JSON, picked up by
+# each robot's ESP32). The "Publish" button in the app uses these.
+network:
+  host: 255.255.255.255   # broadcast address (or a specific robot's IP)
+  port: 8051
+  rate_hz: 4              # bases are static; a few Hz just keeps late joiners fed
+  # Base-frame convention bridge: libsurvive's lighthouse frame looks down -Z,
+  # the firmware models a base looking down +Z (tracker_pose.h). This quaternion
+  # (w,x,y,z) is post-multiplied onto each base pose before sending. Identity by
+  # default — determine the real value empirically at firmware bring-up (compare
+  # the tracker's reported world pose to a known spot). Likely 180deg about X
+  # ([0,1,0,0]) or about Y ([0,0,1,0]).
+  base_axis_fix_quat: [1.0, 0.0, 0.0, 0.0]   # identity: the PC solver (tracker_solver.py) handles the angle convention itself

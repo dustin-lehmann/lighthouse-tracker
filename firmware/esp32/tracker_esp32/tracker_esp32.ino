@@ -1,0 +1,601 @@
+/*
+ * tracker_esp32.ino
+ *
+ *  UART <-> USB bridge + WiFi survey receiver + web dashboard for the Vive tracker.
+ *
+ *  - Parses the STM32's framed messages on Serial1 (RX=IO6, TX=IO5) and prints
+ *    them to USB: text (Debug/Init/LogStatus) verbatim, binary Sample/Status
+ *    decoded into readable lines, anything else hex-dumped.
+ *  - Bidirectional: forwards raw bytes USB -> Serial1, so a host on USB can send
+ *    config frames (SetBaseB / SetWorldA) straight through to the STM32.
+ *  - WiFi: listens for the PC's base-station survey (UDP/JSON, broadcast by
+ *    calibration_app.py, schema "vive-lighthouse-survey/1") and relays it to the
+ *    STM32 as SetWorldA(0x21) = base A in world, SetBaseB(0x20) = base B in
+ *    base-A frame. The survey is identical for every robot, so we just consume
+ *    the broadcast; re-sending each datagram is harmless and configures an
+ *    STM32 that booted late.
+ *  - Web dashboard at http://<esp-ip>/ : whether the survey is arriving, the
+ *    STM32's reported pose, a 3x3 m top-down map (dot + body axes), and a
+ *    scrollable log of STM32 (DBG/INIT/STATUS) + ESP internal messages.
+ *    Needs the ArduinoJson library (Library Manager: "ArduinoJson", v7).
+ *  - Tracking quality shown on the WS2812b RGB LED (IO12).
+ *
+ *  Frame: 0xAA 0x55 | type | len_lo len_hi | payload | crc8(poly 0x07 over type..payload)
+ *  (Must match firmware/communication/messages.h)
+ */
+
+#include <math.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <ArduinoJson.h>
+
+// ---- WiFi / survey reception ----------------------------------------------
+static const char *WIFI_SSID = "bilbolab";
+static const char *WIFI_PASS = "bilbobeutlin";
+static const char *MDNS_HOST = "tracker";         // dashboard at http://tracker.local/
+static const uint16_t SURVEY_PORT = 8051;         // must match viz_config.yaml network.port
+static const uint16_t ANGLES_PORT = 8052;         // raw bearings forwarded here (PC solver listens)
+static const float TESTBED_M = 3.0f;              // map extent (square, metres)
+static WiFiUDP g_udp;
+static WebServer g_http(80);
+static uint8_t g_udpBuf[1024];
+
+static const int UART_RX_PIN = 6;   // <- STM32 USART1 TX (PA9)
+static const int UART_TX_PIN = 5;   // -> STM32 USART1 RX (PA10)
+static const uint32_t LINK_BAUD = 115200, USB_BAUD = 115200;
+
+static const int RGB_PIN  = 12;     // WS2812b data
+static const uint8_t RGB_MAX = 40;  // brightness cap (WS2812b at full is blinding)
+static const uint32_t SMP_PRINT_MS = 1000; // terminal Sample print throttle (0 = off)
+
+enum : uint8_t {
+  MSG_DEBUG = 0x01, MSG_INIT = 0x02, MSG_LOGSTATUS = 0x03,
+  MSG_SAMPLE = 0x10, MSG_STATUS = 0x11, MSG_ANGLES = 0x12,
+  MSG_SET_BASEB = 0x20, MSG_SET_WORLDA = 0x21,
+};
+static const uint8_t FRAME_SYNC0 = 0xAA, FRAME_SYNC1 = 0x55;
+
+#pragma pack(push, 1)
+struct MsgVec3 { float x, y, z; };
+struct MsgQuat { float w, x, y, z; };
+struct MsgSample {
+  uint32_t t_ms; MsgVec3 pos; MsgQuat quat;
+  uint8_t nA, nB; uint16_t rms_mdeg; uint16_t flags;
+  uint8_t watch, seenA, seenB, _pad;   // per-sensor (diode) bitmasks, bit i = sensor i
+};
+struct MsgPose { MsgQuat q; MsgVec3 t; };
+struct MsgStatus {
+  uint32_t uptime_ms, baseA_id, baseB_id; MsgPose baseB_in_A;
+  uint8_t flags, convention; uint16_t _rsv; uint32_t edge_drops, tx_drops;
+};
+struct MsgAngles {
+  uint32_t t_ms, serialA, serialB;
+  float aA0[5], aA1[5], aB0[5], aB1[5];
+  uint8_t haveA, haveB; uint16_t _pad;
+};
+#pragma pack(pop)
+
+static const size_t MAX_PAYLOAD = 256;
+enum PState { WAIT0, WAIT1, GTYPE, GLEN0, GLEN1, GPAY, GCRC };
+static PState pst = WAIT0;
+static uint8_t fType, fCrc, fPay[MAX_PAYLOAD];
+static uint16_t fLen, fIdx;
+static uint32_t goodFrames = 0, crcErr = 0;
+
+// Latest decoded telemetry. Written from the UART event task, read in loop() and
+// the web handlers (also loop context); seq counters flag "new data" without locks.
+static MsgSample g_sample; static bool g_haveSample = false; static uint32_t g_lastSampleMs = 0;
+static MsgStatus g_status; static bool g_haveStatus = false; static uint32_t g_lastStatusMs = 0;
+static MsgAngles g_angles; static volatile uint32_t g_anglesSeq = 0; static uint32_t g_lastAnglesMs = 0;
+static volatile uint32_t g_sampleSeq = 0, g_statusSeq = 0;
+static IPAddress g_pcIP; static bool g_havePC = false;   // captured from the survey sender
+
+// Last survey relayed to the STM32 (written + read in loop context only).
+static uint32_t g_surveyCount = 0, g_lastSurveyMs = 0;
+static float g_lastA_q[4], g_lastA_t[3], g_lastB_q[4], g_lastB_t[3];
+static bool g_haveB = false;
+
+// Text-log ring buffer: the RX callback (small stack) must NOT printf, so it
+// queues text bytes here and loop() drains them.
+static char g_txt[2048];
+static volatile uint16_t g_txtHead = 0, g_txtTail = 0;
+static volatile uint32_t g_txtDropped = 0;
+static void txtPush(const uint8_t *d, int n) {
+  for (int i = 0; i < n; i++) {
+    uint16_t nx = (uint16_t)((g_txtHead + 1) % sizeof(g_txt));
+    if (nx == g_txtTail) { g_txtDropped++; return; }
+    g_txt[g_txtHead] = (char)d[i];
+    g_txtHead = nx;
+  }
+}
+static void txtStr(const char *s) { txtPush((const uint8_t *)s, (int)strlen(s)); }
+
+// Web log ring buffer: written ONLY from loop context (single writer -> no locks),
+// read by the /log handler (also loop). Holds recent USB-mirrored output for the UI.
+static char g_web[4096];
+static uint16_t g_webHead = 0;
+static bool g_webFull = false;
+static void webPutc(char c) {
+  g_web[g_webHead] = c;
+  g_webHead = (uint16_t)((g_webHead + 1) % sizeof(g_web));
+  if (g_webHead == 0) g_webFull = true;
+}
+// Mirror a string to BOTH USB and the web log. loop context only.
+static void emit(const char *s) { while (*s) { Serial.write((uint8_t)*s); webPutc(*s); s++; } }
+
+// ---- WS2812b RGB LED -------------------------------------------------------
+static void setLed(uint8_t r, uint8_t g, uint8_t b) { neopixelWrite(RGB_PIN, r, g, b); }
+
+// LED reflects the number of TRIANGULABLE diodes: those with a complete bearing
+// from BOTH bases (haveA & haveB) — i.e. the ones the host can actually use.
+// No fresh angles -> dim blue "breathing" so you can see the bridge is alive.
+//   0 = red, 1 = orange, 2 = yellow, 3+ = green (3+ also gives orientation).
+static void updateLed() {
+  uint32_t now = millis();
+  bool fresh = (g_anglesSeq != 0) && (now - g_lastAnglesMs < 600);
+  if (!fresh) {
+    float ph = (now % 2000) / 2000.0f;            // 2 s period
+    uint8_t b = (uint8_t)((0.5f - 0.5f * cosf(ph * 2.0f * (float)PI)) * 18.0f);
+    setLed(0, 0, b);
+    return;
+  }
+  int n = __builtin_popcount((g_angles.haveA & g_angles.haveB) & 0x1F);  // diodes seeing BOTH bases (0..5)
+  switch (n) {
+    case 0:  setLed(RGB_MAX, 0, 0); break;                 // red:    none
+    case 1:  setLed(RGB_MAX, RGB_MAX / 4, 0); break;       // orange: 1
+    case 2:  setLed(RGB_MAX / 2, RGB_MAX / 2, 0); break;   // yellow: 2
+    default: { uint8_t g = (uint8_t)min((int)RGB_MAX, RGB_MAX / 2 + (n - 2) * RGB_MAX / 6);
+               setLed(0, g, 0); } break;                   // green:  3+ (brighter with more)
+  }
+}
+
+static inline uint8_t crc8u(uint8_t c, uint8_t b) {
+  c ^= b; for (uint8_t i = 0; i < 8; i++) c = (c & 0x80) ? (c << 1) ^ 0x07 : c << 1; return c;
+}
+
+static const char *qual(uint16_t flags) {
+  switch ((flags >> 6) & 3) { case 0: return "LOST"; case 1: return "WEAK"; case 2: return "TRACK"; default: return "BAD"; }
+}
+
+// ---- WiFi survey -> STM32 -------------------------------------------------
+// Build + send one framed MsgPose (0xAA55 | type | len | <7f w,x,y,z,tx,ty,tz | crc8)
+// to the STM32 over Serial1. Same wire format the USB passthrough already carries.
+static void sendPoseFrame(uint8_t type, const float q[4], const float t[3]) {
+  uint8_t pay[28];
+  memcpy(pay, q, 16);        // quat w,x,y,z
+  memcpy(pay + 16, t, 12);   // pos  tx,ty,tz
+  const uint8_t len_lo = 28, len_hi = 0;
+  uint8_t crc = 0;
+  crc = crc8u(crc, type); crc = crc8u(crc, len_lo); crc = crc8u(crc, len_hi);
+  for (int i = 0; i < 28; i++) crc = crc8u(crc, pay[i]);
+  const uint8_t hdr[5] = {FRAME_SYNC0, FRAME_SYNC1, type, len_lo, len_hi};
+  Serial1.write(hdr, 5);
+  Serial1.write(pay, 28);
+  Serial1.write(crc);
+}
+
+// Pull {quat_wxyz:[4], pos_xyz:[3]} out of a JSON pose object into q/t.
+static bool readPose(JsonVariantConst o, float q[4], float t[3]) {
+  if (o.isNull()) return false;
+  JsonArrayConst qa = o["quat_wxyz"], ta = o["pos_xyz"];
+  if (qa.size() != 4 || ta.size() != 3) return false;
+  for (int i = 0; i < 4; i++) q[i] = qa[i];
+  for (int i = 0; i < 3; i++) t[i] = ta[i];
+  return true;
+}
+
+// Consume one survey datagram (if any) and relay the base poses to the STM32.
+static void pollSurvey() {
+  int n = g_udp.parsePacket();
+  if (n <= 0) return;
+  g_pcIP = g_udp.remoteIP(); g_havePC = true;   // remember the PC, to send angles back
+  int len = g_udp.read(g_udpBuf, sizeof(g_udpBuf) - 1);
+  if (len <= 0) return;
+  g_udpBuf[len] = 0;
+  JsonDocument doc;
+  if (deserializeJson(doc, g_udpBuf, len)) { emit("[ESP] survey JSON parse error\n"); return; }
+  if (strcmp(doc["schema"] | "", "vive-lighthouse-survey/1") != 0) return;
+  float q[4], t[3];
+  bool gotA = readPose(doc["base_A"]["in_world"], q, t);
+  if (gotA) { memcpy(g_lastA_q, q, 16); memcpy(g_lastA_t, t, 12); sendPoseFrame(MSG_SET_WORLDA, q, t); }
+  bool gotB = readPose(doc["base_B"]["in_A"], q, t);
+  if (gotB) { memcpy(g_lastB_q, q, 16); memcpy(g_lastB_t, t, 12); g_haveB = true; sendPoseFrame(MSG_SET_BASEB, q, t); }
+  if (gotA) {
+    g_lastSurveyMs = millis();
+    if (++g_surveyCount == 1) emit("[ESP] first survey received -> SetWorldA/SetBaseB forwarded\n");
+  }
+}
+
+// Forward the latest raw bearings to the PC solver as JSON/UDP (rate-capped).
+// Sent to whoever last published the survey (else broadcast) on ANGLES_PORT.
+static void forwardAngles() {
+  static uint32_t lastSeq = 0, lastMs = 0;
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (g_anglesSeq == lastSeq) return;
+  if (millis() - lastMs < 20) return;            // ~50 Hz cap
+  lastMs = millis(); lastSeq = g_anglesSeq;
+  MsgAngles a = g_angles;                          // snapshot (vs. event task)
+  JsonDocument d;
+  d["schema"] = "vive-tracker-angles/1";
+  d["t"] = a.t_ms;
+  char hx[9];
+  snprintf(hx, sizeof(hx), "%08lX", (unsigned long)a.serialA); d["serialA"] = hx;
+  snprintf(hx, sizeof(hx), "%08lX", (unsigned long)a.serialB); d["serialB"] = hx;
+  d["haveA"] = a.haveA; d["haveB"] = a.haveB;
+  JsonArray jA0 = d["aA0"].to<JsonArray>(), jA1 = d["aA1"].to<JsonArray>();
+  JsonArray jB0 = d["aB0"].to<JsonArray>(), jB1 = d["aB1"].to<JsonArray>();
+  for (int i = 0; i < 5; i++) { jA0.add(a.aA0[i]); jA1.add(a.aA1[i]); jB0.add(a.aB0[i]); jB1.add(a.aB1[i]); }
+  String out; serializeJson(d, out);
+  IPAddress dst = g_havePC ? g_pcIP : IPAddress(255, 255, 255, 255);
+  g_udp.beginPacket(dst, ANGLES_PORT);
+  g_udp.write((const uint8_t *)out.c_str(), out.length());
+  g_udp.endPacket();
+}
+
+// Bring UDP + the web server up when WiFi connects, drop them when the link is
+// lost, and nudge a reconnect periodically. Non-blocking; auto-reconnect does the rest.
+static void wifiTick() {
+  static bool netUp = false;
+  static uint32_t lastTry = 0;
+  bool conn = WiFi.status() == WL_CONNECTED;
+  if (conn && !netUp) {
+    g_udp.begin(SURVEY_PORT);
+    g_http.begin();
+    if (MDNS.begin(MDNS_HOST)) MDNS.addService("http", "tcp", 80);  // http://tracker.local/
+    netUp = true;
+    char line[128];
+    snprintf(line, sizeof(line), "[ESP] wifi connected %s -- dashboard http://%s.local/ (or http://%s/)  survey UDP :%u\n",
+             WiFi.localIP().toString().c_str(), MDNS_HOST, WiFi.localIP().toString().c_str(), SURVEY_PORT);
+    emit(line);
+  } else if (!conn && netUp) {
+    g_udp.stop(); g_http.stop(); MDNS.end(); netUp = false; emit("[ESP] wifi link lost\n");
+  }
+  if (!conn && millis() - lastTry > 5000) { lastTry = millis(); WiFi.reconnect(); }
+}
+
+// Runs in the UART event task (small stack): ONLY store/queue, never printf.
+static void handleFrame() {
+  goodFrames++;
+  if (fType == MSG_DEBUG || fType == MSG_INIT || fType == MSG_LOGSTATUS) {
+    const char *tag = (fType == MSG_INIT) ? "[INIT] " : (fType == MSG_LOGSTATUS) ? "[STATUS] " : "[DBG] ";
+    txtStr(tag); txtPush(fPay, fLen); txtStr("\n");
+  } else if (fType == MSG_SAMPLE &&
+             (fLen == sizeof(MsgSample) || fLen == sizeof(MsgSample) - 4)) {
+    // Accept old (38 B, no diode masks) and new (42 B) Sample. Zero first so the
+    // diode bitmasks read 0 ("off") when talking to an un-updated STM32.
+    memset(&g_sample, 0, sizeof(g_sample));
+    memcpy(&g_sample, fPay, fLen);
+    g_haveSample = true; g_lastSampleMs = millis(); g_sampleSeq++;
+  } else if (fType == MSG_STATUS && fLen == sizeof(MsgStatus)) {
+    memcpy(&g_status, fPay, sizeof(g_status));
+    g_haveStatus = true; g_lastStatusMs = millis(); g_statusSeq++;
+  } else if (fType == MSG_ANGLES && fLen == sizeof(MsgAngles)) {
+    memcpy(&g_angles, fPay, sizeof(g_angles)); g_anglesSeq++; g_lastAnglesMs = millis();
+  } else {
+    txtStr("[unhandled frame]\n");
+  }
+}
+
+// Runs in loop() (large stack): all formatted/float output happens here. Mirrors
+// STM32 text + a decoded Status line to USB and the web log.
+static void flushOutput() {
+  while (g_txtTail != g_txtHead) {     // drain event-task text -> USB + web
+    char c = g_txt[g_txtTail];
+    Serial.write((uint8_t)c); webPutc(c);
+    g_txtTail = (uint16_t)((g_txtTail + 1) % sizeof(g_txt));
+  }
+  if (g_txtDropped) {
+    char b[48]; snprintf(b, sizeof(b), "[ESP] ..%lu log bytes dropped..\n", (unsigned long)g_txtDropped);
+    emit(b); g_txtDropped = 0;
+  }
+
+  static uint32_t lastSampleSeq = 0, lastP = 0;
+  if (SMP_PRINT_MS && g_sampleSeq != lastSampleSeq && millis() - lastP >= SMP_PRINT_MS) { // throttle sample print (USB only)
+    lastP = millis(); lastSampleSeq = g_sampleSeq;
+    MsgSample s = g_sample; // snapshot (avoids tearing vs. the event task)
+    Serial.printf("[SMP] %s pos %.3f %.3f %.3f  q %.3f %.3f %.3f %.3f  nA=%u nB=%u rms=%umd %s\n",
+      (s.flags & (1 << 5)) ? "WORLD" : "baseA",
+      s.pos.x, s.pos.y, s.pos.z, s.quat.w, s.quat.x, s.quat.y, s.quat.z,
+      s.nA, s.nB, s.rms_mdeg, qual(s.flags));
+  }
+
+  static uint32_t lastStatusSeq = 0;
+  if (g_statusSeq != lastStatusSeq) {
+    lastStatusSeq = g_statusSeq;
+    MsgStatus st = g_status; // snapshot
+    char b[160];
+    snprintf(b, sizeof(b), "[STAT] A=%08lX B=%08lX conv=%u flags=0x%02X edrop=%lu txdrop=%lu up=%lus\n",
+      (unsigned long)st.baseA_id, (unsigned long)st.baseB_id, st.convention, st.flags,
+      (unsigned long)st.edge_drops, (unsigned long)st.tx_drops, (unsigned long)(st.uptime_ms / 1000));
+    emit(b);
+  }
+}
+
+static void parseByte(uint8_t b) {
+  switch (pst) {
+    case WAIT0: if (b == FRAME_SYNC0) pst = WAIT1; break;
+    case WAIT1: pst = (b == FRAME_SYNC1) ? GTYPE : (b == FRAME_SYNC0 ? WAIT1 : WAIT0); break;
+    case GTYPE: fType = b; fCrc = crc8u(0, b); pst = GLEN0; break;
+    case GLEN0: fLen = b; fCrc = crc8u(fCrc, b); pst = GLEN1; break;
+    case GLEN1: fLen |= (uint16_t)b << 8; fCrc = crc8u(fCrc, b); fIdx = 0;
+                pst = (fLen > MAX_PAYLOAD) ? WAIT0 : (fLen == 0 ? GCRC : GPAY); break;
+    case GPAY:  fPay[fIdx++] = b; fCrc = crc8u(fCrc, b); if (fIdx >= fLen) pst = GCRC; break;
+    case GCRC:  if (b == fCrc) handleFrame();
+                else { crcErr++; txtStr("[CRC FAIL]\n"); }
+                pst = WAIT0; break;
+  }
+}
+
+// Event-task callback: fires when the UART driver has data (RX FIFO threshold)
+// or after an RX idle timeout (the ESP32's IDLE-line equivalent). Receiving is
+// done by the driver ISR; here we just drain the ring buffer into the parser.
+// Runs in the UART event task, not loop() -- a busy web server can't starve it.
+static void onUartRx() {
+  while (Serial1.available()) parseByte((uint8_t)Serial1.read());
+}
+
+// ---- web dashboard --------------------------------------------------------
+static const char PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vive Tracker</title><style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:#0d1117;color:#c9d1d9;font-family:ui-monospace,Menlo,Consolas,monospace;
+     font-size:13px;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:14px;padding:10px 16px;background:#161b22;border-bottom:1px solid #30363d;flex-wrap:wrap}
+header h1{font-size:14px;margin:0;letter-spacing:.5px}
+.sp{flex:1}.meta{font-size:11px;color:#8b949e}
+.badges{display:flex;gap:10px;padding:10px 16px;flex-wrap:wrap}
+.badge{font-size:12px;font-weight:700;padding:5px 11px;border-radius:18px;border:1px solid #30363d;background:#21262d;color:#9da7b1}
+.b-ok{background:#0f5132;color:#3fb950;border-color:#238636}
+.b-warn{background:#3d2c12;color:#d29922;border-color:#9e6a03}
+.b-bad{background:#3d1f24;color:#f85149;border-color:#6e2530}
+.b-info{background:#0d2b45;color:#58a6ff;border-color:#1f6feb}
+main{display:flex;gap:14px;padding:0 16px;flex-wrap:wrap}
+.card{background:#0f141a;border:1px solid #30363d;border-radius:8px;padding:12px;flex:1;min-width:280px}
+.card h2{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:#7d8794;margin:0 0 8px;border-bottom:1px solid #21262d;padding-bottom:5px}
+table{border-collapse:collapse;width:100%;font-size:12px}
+td{padding:2px 4px}td.k{color:#8b949e;white-space:nowrap}td.v{text-align:right;color:#e6edf3;font-weight:600}
+canvas{width:100%;height:auto;display:block;background:#0a0e13;border-radius:6px}
+.logwrap{padding:12px 16px 16px;flex:1;display:flex;flex-direction:column;min-height:220px}
+.logwrap h2{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:#7d8794;margin:0 0 6px}
+#log{flex:1;overflow:auto;background:#0a0e13;border:1px solid #30363d;border-radius:8px;padding:8px 10px;
+     white-space:pre-wrap;word-break:break-word;font-size:11.5px;line-height:1.5;min-height:180px}
+.ln{display:block}.dbg{color:#9da7b1}.init{color:#58a6ff}.stat{color:#3fb950}.esp{color:#d29922}.err{color:#f85149}
+</style></head><body>
+<header><h1>VIVE TRACKER</h1>
+  <span id="conn" class="badge b-bad">offline</span>
+  <span class="sp"></span>
+  <span class="meta" id="meta">ip … · rssi … · up …</span>
+</header>
+<div class="badges">
+  <span id="bSurvey" class="badge">survey …</span>
+  <span id="bTrack" class="badge">track …</span>
+  <span id="bFrame" class="badge">frame …</span>
+</div>
+<main>
+  <div class="card"><h2>Tracker pose (from STM32)</h2>
+    <table><tbody id="pose"></tbody></table></div>
+  <div class="card"><h2>Calibration survey (to STM32)</h2>
+    <table><tbody id="surv"></tbody></table></div>
+  <div class="card" style="flex:0 0 auto"><h2>Testbed map (3×3 m, top view)</h2>
+    <canvas id="map" width="320" height="320"></canvas></div>
+  <div class="card" style="flex:0 0 auto"><h2>Diodes (tracker body)</h2>
+    <canvas id="diodes" width="200" height="200"></canvas>
+    <div class="meta" id="diodeLegend" style="margin-top:6px"></div></div>
+</main>
+<div class="logwrap"><h2>Log (STM32 + ESP)</h2><div id="log"></div></div>
+<script>
+const $=id=>document.getElementById(id);
+const TB=3.0, R2D=180/Math.PI;
+function esc(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+function fix(v,n){return (v==null||isNaN(v))?"—":(+v).toFixed(n);}
+function row(k,v){return `<tr><td class="k">${k}</td><td class="v">${v}</td></tr>`;}
+function setBadge(el,txt,cls){el.textContent=txt;el.className="badge "+cls;}
+function quatToR(q){let[w,x,y,z]=q;const n=Math.hypot(w,x,y,z)||1;w/=n;x/=n;y/=n;z/=n;
+  return [[1-2*(y*y+z*z),2*(x*y-z*w),2*(x*z+y*w)],[2*(x*y+z*w),1-2*(x*x+z*z),2*(y*z-x*w)],
+          [2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y)]];}
+function euler(q){const R=quatToR(q);
+  const yaw=Math.atan2(R[1][0],R[0][0]),pitch=Math.asin(-Math.max(-1,Math.min(1,R[2][0]))),roll=Math.atan2(R[2][1],R[2][2]);
+  return [yaw*R2D,pitch*R2D,roll*R2D];}
+
+function drawMap(d){const cv=$("map"),g=cv.getContext("2d"),W=cv.width,H=cv.height,P=24,S=Math.min(W,H)-2*P;
+  g.clearRect(0,0,W,H);
+  const X=x=>P+x/TB*S, Y=y=>H-P-y/TB*S;        // world (0..3,0..3) -> screen, y up
+  g.strokeStyle="#161d26";g.lineWidth=1;
+  for(let m=0;m<=TB+1e-6;m+=0.5){g.beginPath();g.moveTo(X(m),Y(0));g.lineTo(X(m),Y(TB));g.stroke();
+    g.beginPath();g.moveTo(X(0),Y(m));g.lineTo(X(TB),Y(m));g.stroke();}
+  g.strokeStyle="#2f81f7";g.lineWidth=2;g.strokeRect(X(0),Y(TB),S,S);
+  g.fillStyle="#566";g.font="10px monospace";g.fillText("x→",X(TB)-18,Y(0)+14);g.fillText("y↑",X(0)-2,Y(TB)+10);
+  const s=d.sample;
+  if(s&&s.have&&s.pos){const px=s.pos[0],py=s.pos[1],L=0.5;
+    if(!s.single){                                          // body axes only when orientation is known
+      const R=quatToR(s.quat);
+      const axes=[[R[0][0],R[1][0],"#ff6b6b"],[R[0][1],R[1][1],"#69db7c"]]; // body X (red), Y (green)
+      for(const[ax,ay,col]of axes){g.strokeStyle=col;g.lineWidth=2.5;g.beginPath();
+        g.moveTo(X(px),Y(py));g.lineTo(X(px+L*ax),Y(py+L*ay));g.stroke();}
+    }
+    g.fillStyle=["#f85149","#d29922","#3fb950","#a371f7"][s.qual||0];
+    g.beginPath();g.arc(X(px),Y(py),s.single?7:6,0,7);g.fill();
+    g.fillStyle="#e6edf3";g.font="11px monospace";g.fillText(`(${fix(px,2)}, ${fix(py,2)})`,X(px)+9,Y(py)-7);
+  }else{g.fillStyle="#56606b";g.font="12px monospace";g.fillText("no pose",W/2-26,H/2);}
+}
+
+const DI_BOTH="#3fb950",DI_A="#39d0d8",DI_B="#d29922",DI_NONE="#6e7681",DI_OFF="#30363d";
+const SENSORS=[[26,0],[0,26],[0,-26],[-26,0],[0,0]];   // body-frame mm, index = sensor
+function drawDiodes(s){const cv=$("diodes"),g=cv.getContext("2d"),W=cv.width,H=cv.height;
+  g.clearRect(0,0,W,H);const cx=W/2,cy=H/2,sc=(Math.min(W,H)/2-24)/30;
+  g.strokeStyle="#21262d";g.lineWidth=2;g.beginPath();
+  g.moveTo(cx-26*sc,cy);g.lineTo(cx+26*sc,cy);g.moveTo(cx,cy-26*sc);g.lineTo(cx,cy+26*sc);g.stroke();
+  const have=s&&s.have;
+  for(let i=0;i<5;i++){const X=cx+SENSORS[i][0]*sc,Y=cy-SENSORS[i][1]*sc;let col=DI_OFF;
+    if(have){const w=(s.watch>>i)&1,a=(s.seenA>>i)&1,b=(s.seenB>>i)&1;
+      col=!w?DI_OFF:(a&&b)?DI_BOTH:a?DI_A:b?DI_B:DI_NONE;}
+    g.fillStyle=col;g.beginPath();g.arc(X,Y,11,0,7);g.fill();
+    g.fillStyle="#0d1117";g.font="bold 10px monospace";g.textAlign="center";g.textBaseline="middle";g.fillText("S"+i,X,Y);}
+  g.textAlign="left";g.textBaseline="alphabetic";}
+function diodeLegend(){return [["both A+B",DI_BOTH],["base A",DI_A],["base B",DI_B],["no light",DI_NONE],["off",DI_OFF]]
+  .map(([t,c])=>`<span style="color:${c}">●</span> ${t}`).join("&nbsp; ");}
+
+function render(d){
+  $("meta").textContent=`ip ${d.esp.ip} · rssi ${d.esp.rssi} dBm · up ${d.esp.uptime}s`;
+  // badges
+  const sv=d.survey;
+  if(!sv.have)setBadge($("bSurvey"),"survey: none","b-bad");
+  else if(sv.ageMs<3000)setBadge($("bSurvey"),`survey: live (${sv.count})`,"b-ok");
+  else setBadge($("bSurvey"),`survey: stale ${(sv.ageMs/1000|0)}s`,"b-warn");
+  const s=d.sample;
+  if(!s.have)setBadge($("bTrack"),"track: no data","b-bad");
+  else{const q=["LOST","WEAK","TRACK","BAD"][s.qual],cls=["b-bad","b-warn","b-ok","b-bad"][s.qual];
+    const stale=s.ageMs>=800;setBadge($("bTrack"),"track: "+(stale?"stale":q),stale?"b-warn":cls);}
+  setBadge($("bFrame"),"frame: "+((s.have&&s.world)?"WORLD":"base-A"),(s.have&&s.world)?"b-info":"b-warn");
+  // pose table
+  let p="";
+  if(s.have){
+    p+=row("mode",s.single?"single-diode · position only":"6-DoF pose");
+    p+=row("pos x / y / z",`${fix(s.pos[0],3)} / ${fix(s.pos[1],3)} / ${fix(s.pos[2],3)} m`);
+    if(!s.single){const e=euler(s.quat);
+      p+=row("quat w x y z",`${s.quat.map(v=>fix(v,3)).join(" ")}`);
+      p+=row("yaw / pitch / roll",`${fix(e[0],1)} / ${fix(e[1],1)} / ${fix(e[2],1)} °`);}
+    p+=row("sensors A / B",`${s.nA} / ${s.nB}`);
+    p+= s.single ? row("ray gap",`${s.rms} mm`) : row("residual RMS",`${fix(s.rms/1000,2)} °`);
+    p+=row("flags",`0x${(s.flags>>>0).toString(16)}`);
+    p+=row("sample age",`${s.ageMs} ms`);
+  }else p+=row("status","waiting for STM32 …");
+  if(d.status.have){const st=d.status;
+    p+=row("base A / B id",`${st.baseA} / ${st.baseB}`);
+    p+=row("convention",st.conv);
+    p+=row("edge / tx drops",`${st.edrops} / ${st.txdrops}`);
+    p+=row("STM32 uptime",`${st.uptime}s`);}
+  $("pose").innerHTML=p;
+  // survey table
+  let u="";
+  u+=row("datagrams",sv.count);
+  u+=row("last",sv.have?`${(sv.ageMs/1000).toFixed(1)}s ago`:"—");
+  if(sv.have&&sv.A){u+=row("A pos (world)",sv.A.t.map(v=>fix(v,3)).join(" "));
+    u+=row("A quat",sv.A.q.map(v=>fix(v,3)).join(" "));}
+  if(sv.have&&sv.B){u+=row("B pos (in A)",sv.B.t.map(v=>fix(v,3)).join(" "));
+    u+=row("B quat",sv.B.q.map(v=>fix(v,3)).join(" "));}
+  $("surv").innerHTML=u;
+  drawMap(d);
+  drawDiodes(s);
+}
+$("diodeLegend").innerHTML=diodeLegend();
+
+let connOk=false;
+async function tick(){try{const d=await(await fetch("/data")).json();render(d);
+    if(!connOk){connOk=true;setBadge($("conn"),"online","b-ok");}
+  }catch(e){if(connOk){connOk=false;}setBadge($("conn"),"offline","b-bad");}}
+async function tickLog(){try{const t=await(await fetch("/log")).text();
+    const pre=$("log"),atBottom=pre.scrollHeight-pre.scrollTop-pre.clientHeight<40;
+    pre.innerHTML=t.split("\n").map(l=>{let c="ln";
+      if(l.startsWith("[DBG]"))c="ln dbg";else if(l.startsWith("[INIT]"))c="ln init";
+      else if(l.startsWith("[STATUS]")||l.startsWith("[STAT]"))c="ln stat";
+      else if(l.startsWith("[ESP]"))c="ln esp";
+      else if(l.indexOf("CRC")>=0||l.indexOf("FAIL")>=0||l.indexOf("error")>=0||l.indexOf("unhandled")>=0)c="ln err";
+      return `<span class="${c}">${esc(l)}</span>`;}).join("\n");
+    if(atBottom)pre.scrollTop=pre.scrollHeight;
+  }catch(e){}}
+setInterval(tick,250);setInterval(tickLog,700);tick();tickLog();
+</script></body></html>)HTML";
+
+static void handleRoot() { g_http.send_P(200, "text/html", PAGE); }
+
+static void handleData() {
+  uint32_t now = millis();
+  MsgSample s = g_sample;   // snapshots (avoid tearing vs. the event task)
+  MsgStatus st = g_status;
+  JsonDocument d;
+  JsonObject esp = d["esp"].to<JsonObject>();
+  esp["ip"] = WiFi.localIP().toString();
+  esp["rssi"] = WiFi.RSSI();
+  esp["uptime"] = now / 1000;
+
+  JsonObject sv = d["survey"].to<JsonObject>();
+  sv["have"] = g_surveyCount > 0;
+  sv["count"] = g_surveyCount;
+  sv["ageMs"] = g_surveyCount ? (long)(now >= g_lastSurveyMs ? now - g_lastSurveyMs : 0) : -1;
+  if (g_surveyCount) {
+    JsonObject a = sv["A"].to<JsonObject>();
+    JsonArray aq = a["q"].to<JsonArray>(); for (int i = 0; i < 4; i++) aq.add(g_lastA_q[i]);
+    JsonArray at = a["t"].to<JsonArray>(); for (int i = 0; i < 3; i++) at.add(g_lastA_t[i]);
+    if (g_haveB) {
+      JsonObject b = sv["B"].to<JsonObject>();
+      JsonArray bq = b["q"].to<JsonArray>(); for (int i = 0; i < 4; i++) bq.add(g_lastB_q[i]);
+      JsonArray bt = b["t"].to<JsonArray>(); for (int i = 0; i < 3; i++) bt.add(g_lastB_t[i]);
+    }
+  }
+
+  JsonObject sm = d["sample"].to<JsonObject>();
+  sm["have"] = g_haveSample;
+  if (g_haveSample) {
+    sm["ageMs"] = (long)(now >= g_lastSampleMs ? now - g_lastSampleMs : 0);
+    sm["world"] = (bool)(s.flags & (1 << 5));
+    sm["qual"] = (s.flags >> 6) & 3;
+    JsonArray pos = sm["pos"].to<JsonArray>(); pos.add(s.pos.x); pos.add(s.pos.y); pos.add(s.pos.z);
+    JsonArray q = sm["quat"].to<JsonArray>(); q.add(s.quat.w); q.add(s.quat.x); q.add(s.quat.y); q.add(s.quat.z);
+    sm["nA"] = s.nA; sm["nB"] = s.nB; sm["rms"] = s.rms_mdeg; sm["flags"] = s.flags;
+    sm["single"] = (s.flags & (1u << 8)) != 0;   // FLAG_SINGLE_DIODE: position-only
+    sm["watch"] = s.watch; sm["seenA"] = s.seenA; sm["seenB"] = s.seenB;
+  }
+
+  JsonObject stj = d["status"].to<JsonObject>();
+  stj["have"] = g_haveStatus;
+  if (g_haveStatus) {
+    char hex[9];
+    snprintf(hex, sizeof(hex), "%08lX", (unsigned long)st.baseA_id); stj["baseA"] = hex;
+    snprintf(hex, sizeof(hex), "%08lX", (unsigned long)st.baseB_id); stj["baseB"] = hex;
+    stj["conv"] = st.convention;
+    stj["edrops"] = st.edge_drops; stj["txdrops"] = st.tx_drops; stj["uptime"] = st.uptime_ms / 1000;
+  }
+
+  String out; serializeJson(d, out);
+  g_http.send(200, "application/json", out);
+}
+
+static void handleLog() {
+  String out; out.reserve(sizeof(g_web) + 1);
+  if (g_webFull) for (uint16_t i = g_webHead; i < sizeof(g_web); i++) out += g_web[i];
+  for (uint16_t i = 0; i < g_webHead; i++) out += g_web[i];
+  g_http.send(200, "text/plain", out);
+}
+
+void setup() {
+  Serial.begin(USB_BAUD);
+  Serial1.setRxBufferSize(1024);   // must precede begin(); absorbs loop/web-server jitter
+  Serial1.begin(LINK_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
+  Serial1.setRxTimeout(2);         // fire onReceive after ~2 idle byte-times (idle-line)
+  Serial1.onReceive(onUartRx);     // interrupt/event-driven RX, no polling needed
+  setLed(0, 0, RGB_MAX);  // blue while waiting for the first sample
+
+  WiFi.mode(WIFI_STA);            // station; survey reception + web dashboard
+  WiFi.setHostname(MDNS_HOST);    // DHCP hostname; mDNS started in wifiTick on connect
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);  // non-blocking; wifiTick() brings UDP + HTTP + mDNS up on connect
+  g_http.on("/", handleRoot);
+  g_http.on("/data", handleData);
+  g_http.on("/log", handleLog);
+
+  delay(200);
+  Serial.println("\n===== Vive Tracker bridge + dashboard =====");
+  Serial.printf(" link Serial1 RX=IO%d TX=IO%d @%lu 8N1 (event-driven); USB host->STM32 passthrough on\n",
+                UART_RX_PIN, UART_TX_PIN, LINK_BAUD);
+  Serial.printf(" WiFi STA \"%s\" -> survey UDP :%u -> SetWorldA/SetBaseB; dashboard http://%s.local/\n", WIFI_SSID, SURVEY_PORT, MDNS_HOST);
+  Serial.printf(" RGB IO%d: diodes seeing BOTH bases -> blue=idle red=0 orange=1 yellow=2 green=3+\n", RGB_PIN);
+}
+
+void loop() {
+  // RX/parse happens in onUartRx() (event task). loop() does printing,
+  // USB<->STM32 forwarding, the network, and the LED.
+  flushOutput();
+  while (Serial.available()) Serial1.write((uint8_t)Serial.read()); // USB host -> STM32 (raw frames)
+  wifiTick();             // keep WiFi/UDP/HTTP up
+  pollSurvey();           // network survey -> SetWorldA/SetBaseB -> STM32
+  forwardAngles();        // raw bearings -> PC solver (UDP)
+  g_http.handleClient();  // serve the dashboard
+
+  static uint32_t lastLed = 0;
+  if (millis() - lastLed >= 30) { lastLed = millis(); updateLed(); }
+}

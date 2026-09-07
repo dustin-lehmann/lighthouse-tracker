@@ -1,0 +1,36 @@
+{
+  "_comment": "Copy to config.json and fill in. Run discover.py to read the device ids off your hardware.",
+
+  "_comment_backend": "Which tracking stack to use: 'openvr' (SteamVR) or 'libsurvive' (pysurvive). Override per-run with --backend.",
+  "backend": "libsurvive",
+
+  "_comment_openvr": "openvr identifies devices by SteamVR serial (LHB-... bases, LHR-... trackers).",
+  "base_A_serial": "LHB-XXXXXXXX",
+  "base_B_serial": "LHB-XXXXXXXX",
+  "tracker_serial": "LHR-XXXXXXXX",
+
+  "_comment_libsurvive": "libsurvive identifies devices by object name (e.g. LH0/LH1 for bases, T20 or a serial for the tracker). libsurvive_args is passed straight to SimpleContext (e.g. ['--force-calibrate'] for a fresh calibration).",
+  "base_A_name": "LH0",
+  "base_B_name": "LH1",
+  "tracker_name": "",
+  "libsurvive_args": [],
+
+  "_comment_mount": "Pose of the reference tracker IN the testbed frame (the known mount). Leave identity to stay in the raw source frame.",
+  "tracker_mount_in_testbed": {
+    "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+    "pos_xyz": [0.0, 0.0, 0.0]
+  },
+
+  "_comment_net": "Where stream.py publishes. host can be the Pi's IP, or a broadcast address with broadcast=true.",
+  "network": {
+    "host": "255.255.255.255",
+    "port": 8051,
+    "broadcast": true,
+    "rate_hz": 30.0
+  },
+
+  "survey": {
+    "num_samples": 500,
+    "sample_rate_hz": 120.0
+  }
+}

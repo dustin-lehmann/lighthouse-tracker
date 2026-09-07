@@ -1,0 +1,49 @@
+# ---------------------------------------------------------------- KiCad ------
+# Auto ZIP backups and local-history snapshots (File > Local History).
+*-backups/
+.history/
+fp-info-cache
+# Per-user panel/layer/zoom state, not design data.
+*.kicad_prl
+# Editor lock files and rescue/backup copies.
+*.lck
+~*.lck
+*-bak
+*.bak
+# Generated fabrication output.
+gerbers/
+*.gbr
+*.drl
+*.gbrjob
+
+# -------------------------------------------------------- STM32CubeIDE ------
+Debug/
+Release/
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+*.su
+*.o
+*.d
+
+# ------------------------------------------------------- Arduino / ESP32 ----
+build/
+*.ino.bin
+*.ino.elf
+
+# ------------------------------------------------------------- Python -------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+# Generated survey output (config.json IS tracked: it holds the room calibration).
+survey_result.json
+
+# ------------------------------------------------------- Editors / OS -------
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
