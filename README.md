@@ -735,6 +735,73 @@ wrong rather than only that the final pose is bad.
 
 ---
 
+## TODO
+
+### Stream measurements per sweep (`MsgSweep`) instead of only snapshots
+
+**Why.** `MsgAngles` is a snapshot every 50 ms: the latest angle per diode × base × axis that is
+younger than 250 ms, with one timestamp for the whole message. That has three consequences:
+
+- **Mixed measurement times.** With two bases each base+axis is only updated every 33 ms
+  (cycle 0: A axis 0, 1: A axis 1, 2: B axis 0, 3: B axis 1). One `MsgAngles` combines angles up
+  to ~25 ms apart (up to 250 ms when stale), yet the solver triangulates them as simultaneous.
+  At 0.5 m/s, 25 ms is already ~12 mm.
+- **Data thrown away.** 120 sweeps/s arrive, 20 snapshots/s leave — ~5 of 6 measurements are
+  overwritten.
+- **No basis for IMU fusion.** Without a timestamp per measurement, sweeps cannot be fed to a
+  Kalman filter one at a time or aligned with IMU samples.
+
+**What.** One V1 cycle = one base station, one rotor, one sweep over all diodes — the same shape as
+a Lighthouse V2 sweep block in the Crazyflie firmware (one base, one plane, all diodes). Draft:
+
+```c
+// host <- STM32, one per cycle (one base, one rotor). Draft, not implemented.
+struct MsgSweep {
+    uint32_t t_us;           // cycle time (master sync), µs, STM32 clock
+    uint32_t serial;         // base station serial (0 = not known yet)
+    uint8_t  role;           // 0 = A (master), 1 = B (slave)
+    uint8_t  axis;           // rotor 0/1   (V2 later: plane 0/1)
+    uint8_t  valid;          // bit i = diode i hit this cycle
+    uint8_t  flags;          // e.g. cross-check failed, calibration known
+    float    angle[5];       // phase-corrected angle per diode (rad)
+    uint16_t width[5];       // sweep pulse width per diode (0.1 µs): quality / outliers
+};                           // 42 bytes
+```
+
+**Benefits.**
+- Every measurement at its real time → per-sweep Kalman update, IMU time alignment.
+- All 120 sweeps/s instead of 20 snapshots/s.
+- Timing policy (which sweeps to combine, motion compensation) moves to the PC, where it is testable.
+- Raw recordings for offline evaluation / datasets.
+- Pulse width per diode for reflection rejection (and possibly a distance hint).
+- Same shape as a V2 measurement (base + plane + per-diode angle + time) → PC side survives a V2 switch.
+
+**Costs / pitfalls.**
+- [ ] **UART bandwidth.** 42 B + 6 B framing = 48 B × 120 Hz = 57.6 kbit/s — half of 115 200 baud
+  before text logs. The STM32↔ESP32 link is a board trace: raise to 460 800 or 921 600 baud
+  (`huart1` in `tracker_stm32.ioc`, `Serial1.begin` in `tracker_esp32.ino`).
+- [ ] **Block assembly.** Each diode reports its sweep separately; the firmware must collect
+  "same cycle, same base, same axis" across diodes (group by role, axis and cycle timing).
+  Per-diode angles are already timer-independent (each is measured against that diode's own sync,
+  so sensor 4 on TIM5 vs. TIM2 does not matter); only the block timestamp needs one common clock.
+- [ ] **Clock for IMU fusion.** Timestamps must come from the device that also timestamps the IMU;
+  Wi-Fi arrival times jitter by milliseconds.
+- [ ] **Protocol change in all three places** (`messages.h`, ESP32 sketch, Python hosts).
+  `tracker_solver.py`, `solve_from_angles.py` and the ESP32 dashboard consume `MsgAngles` →
+  **keep `MsgAngles`**, add `MsgSweep` as a new type (e.g. `0x14`), forward it as JSON
+  (`vive-tracker-sweep/1`).
+- [ ] **Coordinate** with the IdeenExpo use: the dashboard / LED logic depends on the current messages.
+
+**Suggested order.**
+1. [ ] Verify the reworked decoder (`firmware/host_test`) on hardware first — otherwise two changes
+   get debugged at once.
+2. [ ] Add `MsgSweep` next to `MsgAngles`, raise the baud rate, extend `firmware/host_test` with a
+   block-assembly scenario.
+3. [ ] PC logger that records sweeps → first datasets.
+4. [ ] Kalman filter / IMU fusion on per-sweep measurements.
+
+---
+
 ## References
 
 `material/datasheets/` holds the local copies:
