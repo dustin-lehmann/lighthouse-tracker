@@ -148,6 +148,8 @@ void firmware() {
 	           (unsigned long)TS4231::measureDelayMs());
 	for (int i = 0; i < NUM_SENSORS; i++) {
 		sensors[i].init(sensor_cfg[i]);
+		// Capture timestamps are only comparable between sensors on the same timer.
+		tracker.setTimebase(i, sensor_cfg[i].htim == &htim5 ? 1 : 0);
 		comm.initf("  sensor %d: %s", i, kPinNames[i]);
 	}
 	comm.initf("init done; waiting for Lighthouse light...");
@@ -320,12 +322,12 @@ void firmware() {
 				if (!sensors[i].isWatching()) continue;
 				const LighthouseSensor &d = decoders[i];
 				comm.statusf(
-					"dec S%d sy=%lu sw=%lu rej=%lu bad=%lu c0=%lu.%lu/%lu.%luus lk=%d%d | A %lu/%luus B %lu/%luus solo=%08lX",
+					"dec S%d sy=%lu sw=%lu rej=%lu bad=%lu c0=%lu.%lu/%lu.%luus lk=%d%d tr=%d | A %lu/%luus B %lu/%luus solo=%08lX",
 					i, (unsigned long)d.syncs(), (unsigned long)d.sweeps(),
 					(unsigned long)d.rejectedPulses(), (unsigned long)d.inconsistentCycles(),
 					(unsigned long)(d.syncCenterUs10(0) / 10), (unsigned long)(d.syncCenterUs10(0) % 10),
 					(unsigned long)(d.syncCenterUs10(1) / 10), (unsigned long)(d.syncCenterUs10(1) % 10),
-					d.syncLocked(0), d.syncLocked(1),
+					d.syncLocked(0), d.syncLocked(1), tracker.sensorTrusted(i),
 					(unsigned long)(tracker.lastDt(i, 0, 0) / 100), (unsigned long)(tracker.lastDt(i, 0, 1) / 100),
 					(unsigned long)(tracker.lastDt(i, 1, 0) / 100), (unsigned long)(tracker.lastDt(i, 1, 1) / 100),
 					(unsigned long)tracker.soloSerial(i));
@@ -336,11 +338,12 @@ void firmware() {
 				angle_mdeg(0, 0, 0, now), angle_mdeg(0, 0, 1, now),
 				angle_mdeg(0, 1, 0, now), angle_mdeg(0, 1, 1, now));
 
-			comm.statusf("ootx: ok=%lu crcerr=%lu bases=%d A=%08lX%s B=%08lX%s soloDrop=%lu",
+			comm.statusf("ootx: ok=%lu crcerr=%lu bases=%d A=%08lX%s B=%08lX%s soloDrop=%lu phMis=%lu vRej=%lu",
 				(unsigned long)tracker.framesOk(), (unsigned long)tracker.framesBad(), tracker.numBases(),
 				(unsigned long)tracker.roleSerial(0), tracker.roleInfo(0) ? "(cal)" : "",
 				(unsigned long)tracker.roleSerial(1), tracker.roleInfo(1) ? "(cal)" : "",
-				(unsigned long)tracker.droppedSolo());
+				(unsigned long)tracker.droppedSolo(), (unsigned long)tracker.phaseMismatches(),
+				(unsigned long)tracker.rejectedVotes());
 
 			// ---- binary Status (1 Hz): base IDs + error counters (no on-chip pose) ----
 			{

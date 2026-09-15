@@ -126,8 +126,19 @@ LighthouseSensor::Event LighthouseSensor::feedEdge(uint32_t t) {
 	const uint32_t start    = prev_t_;       // rising edge of a high pulse
 	prev_t_ = t;
 
-	if (interval > PULSE_MAX)
-		return ev;           // idle gap between pulses -> nothing to emit
+	if (interval > PULSE_MAX) {
+		expect_gap_ = false; // long dark gap -> the next interval is light
+		return ev;
+	}
+	// Light and dark alternate. Right after a pulse, a SHORT interval is the dark
+	// gap to the next pulse (e.g. two flashes < 200 us apart) -- without this it
+	// would be decoded as a phantom sync/sweep. Every long gap resynchronizes, so
+	// a dropped edge costs at most one cycle.
+	if (expect_gap_) {
+		expect_gap_ = false;
+		return ev;
+	}
+	expect_gap_ = true;      // this interval is a pulse; the next one is dark
 
 	ev.t_start = start;
 

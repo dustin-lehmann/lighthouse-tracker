@@ -17,9 +17,22 @@
  *
  *  OOTX is decoded on every sensor (three streams per sensor: master, slave,
  *  solo), so identity and calibration no longer depend on sensor 0 being lit.
- *  Base calibration is stored by SERIAL. Role serials are learned from paired
- *  streams (authoritative); a base only ever seen solo is placed by its OOTX
- *  mode field (1 = "b" master -> A, otherwise B).
+ *  Base calibration is stored by SERIAL. A base only ever seen solo is placed by
+ *  its OOTX mode field (1 = "b" master -> A, otherwise B).
+ *
+ *  Robustness against a single misbehaving sensor:
+ *    - Role VOTES: a paired OOTX frame is a vote "role r = serial". A role is set
+ *      after ROLE_VOTES_SET votes and replaced only after ROLE_VOTES_REPLACE net
+ *      votes (votes for the current holder count against a challenger), so one
+ *      sensor with a wrong cycle order cannot flip A/B.
+ *    - PHASE reference per timebase (sensors whose capture timestamps share one
+ *      timer): paired cycles give the master sync time and the master->slave
+ *      offset. A reference is only moved by consistent updates; two different
+ *      sensors disagreeing re-seed it. A sensor whose paired cycles contradict the
+ *      reference is untrusted: its paired frames do not vote and its paired sweeps
+ *      are dropped. Solo sweeps are attributed from timing immediately (no wait
+ *      for an OOTX frame), and a stale solo serial is corrected at once. Sensors
+ *      without a fresh reference in their timebase fall back to the OOTX serial.
  *
  *  Created on: Jun 14, 2026
  *      Author: lehmann
@@ -52,6 +65,8 @@ public:
 
 	void   reset();
 	void   resetSensor(int sensor);   // sensor (re)configured: drop its streams/measurements
+	// Sensors reporting timestamps from the same timer share a timebase (0..MAX_TIMEBASES-1).
+	void   setTimebase(int sensor, uint8_t timebase);
 	Report onEvent(int sensor, const LighthouseSensor::Event &ev, uint32_t now_ms);
 
 	// Role 0 = A (master), 1 = B (slave).
@@ -73,11 +88,32 @@ public:
 	uint32_t framesBad()     const { return frames_bad_; }
 	uint32_t droppedSolo()   const { return dropped_solo_; }  // solo sweeps without known identity
 	uint32_t soloSerial(int sensor) const { return solo_serial_[sensor]; }
+	uint32_t phaseMismatches() const { return phase_mismatch_; }  // sweeps dropped: order contradicts phase reference
+	uint32_t rejectedVotes()   const { return rejected_votes_; }  // paired frames from untrusted sensors
+	bool     sensorTrusted(int sensor) const { return trusted_[sensor]; }
+
+	static constexpr int      MAX_TIMEBASES      = 2;
+	static constexpr uint8_t  ROLE_VOTES_SET     = 2;      // votes to assign an empty role
+	static constexpr uint8_t  ROLE_VOTES_REPLACE = 3;      // net votes to replace a held role
+	static constexpr int32_t  PHASE_TOL_TICKS    = 15000;  // 150 us around the expected sync phase
+	static constexpr uint32_t PHASE_STALE_MS     = 250;    // reference unusable after this long
 
 private:
 	struct Meas { uint32_t dt = 0; uint32_t ms = 0; bool valid = false; };
+	struct Vote { uint32_t serial = 0; uint8_t votes = 0; };
+	struct PhaseRef {
+		bool     valid = false;
+		uint32_t t_master = 0;       // last master sync start (ticks, this timebase)
+		int32_t  slave_off = 0;      // master -> slave sync offset (ticks)
+		uint32_t ms = 0;             // wall clock of last consistent update
+		uint8_t  contra_mask = 0;    // sensors that contradicted since last consistent update
+	};
 
 	void setRole(int role, uint32_t serial, bool authoritative, Report &rep);
+	void vote(int role, uint32_t serial, Report &rep);
+	bool updatePhase(int sensor, uint32_t t_master, int32_t slave_off, uint32_t now_ms);
+	int  phaseRole(int sensor, uint32_t sync_t, uint32_t now_ms) const;   // 0, 1, or -1 unknown
+	void clearRoleMeasurements(int role);
 	BaseStationInfo *store(const BaseStationInfo &info, bool &is_new);
 
 	OOTXDecoder     ootx_[MAX_SENSORS][3];
@@ -87,7 +123,14 @@ private:
 	int             n_bases_ = 0;
 	uint32_t        role_serial_[2] = { 0, 0 };
 	bool            role_auth_[2]   = { false, false };  // learned from a paired stream
+	Vote            challenger_[2];
+	uint8_t         timebase_[MAX_SENSORS] = {};
+	PhaseRef        phase_[MAX_TIMEBASES];
+	uint32_t        last_slot0_t_[MAX_SENSORS] = {};
+	bool            have_slot0_[MAX_SENSORS] = {};
+	bool            trusted_[MAX_SENSORS] = { true, true, true, true, true, true, true, true };
 	uint32_t        frames_ok_ = 0, frames_bad_ = 0, dropped_solo_ = 0;
+	uint32_t        phase_mismatch_ = 0, rejected_votes_ = 0;
 };
 
 #endif /* FIRMWARE_TRACKING_BASE_TRACKER_H_ */

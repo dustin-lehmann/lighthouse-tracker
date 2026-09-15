@@ -11,9 +11,11 @@
  *        encoded in (sweep CENTER - that base's sync start).
  *
  *  Pulses are extracted by classifying each inter-edge interval by DURATION
- *  (short = a high pulse, long = the idle gap between pulses). This is self-
- *  synchronizing and robust to an occasional dropped edge -- no rise/fall parity
- *  to lose.
+ *  (short = a light pulse, long = the dark gap between pulses), plus light/dark
+ *  alternation: after a pulse, the next short interval is a dark gap (two
+ *  flashes closer than PULSE_MAX would otherwise create a phantom pulse). Every
+ *  long gap resynchronizes, so a dropped edge costs at most one cycle and no
+ *  rise/fall polarity is assumed.
  *
  *  Sync width decoding: nominal lengths are 62.5 + code*10.417 us, but the
  *  ABSOLUTE width seen through a TS4231 is not reliable. nairol/LighthouseRedox
@@ -145,6 +147,7 @@ private:
 	// pulse extraction
 	bool     have_prev_ = false;
 	uint32_t prev_t_    = 0;
+	bool     expect_gap_ = false;  // next short interval is dark (set after each pulse, cleared by long gaps)
 
 	// sync width lattice tracking (per slot)
 	int32_t  center_[2]  = { SYNC_CENTER0, SYNC_CENTER0 };  // code-0 window center (ticks)

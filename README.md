@@ -507,6 +507,17 @@ them and they are the natural interface if on-chip solving ever returns.
   slave = **B** (TDM order, certain); in a 1-sync cycle the sensor decodes that base's own
   OOTX stream and uses its serial (a ~400 µs sync phase jump restarts that identity).
   Unidentified solo sweeps are dropped, never guessed. OOTX is decoded on every sensor.
+- **One faulty sensor must not flip A/B.** A CRC-valid frame proves the *bits*, not the
+  master/slave *order* a sensor assigned them (a spurious pulse can reorder a cycle).
+  `BaseTracker` therefore (a) treats paired frames as **votes** — a role is set after 2 and
+  replaced only after 3 net votes; (b) keeps a **phase reference per timer** (TIM2 sensors,
+  TIM5 sensor) from paired cycles: master sync time + master→slave offset. A sensor whose
+  cycles contradict it is untrusted (no votes, paired sweeps dropped; status `tr=0`,
+  `vRej`, `phMis`). Sensors seeing a single base get their identity **from timing
+  immediately**, instead of waiting 3–6 s for that base's OOTX frame.
+- **Light and dark alternate.** Classifying inter-edge intervals by duration alone turns a
+  short *dark* gap (< 200 µs, e.g. a spurious second flash) into a phantom sync. After a
+  pulse-length interval the next short interval is treated as dark; every long gap resyncs.
 - The sweep belongs to the base whose sync had `skip == 0`; the angle is proportional to
   `sweep_center − that base's sync_t`, and must fall in the 1000–7000 µs window.
 - **The 33-byte OOTX payload is interleaved per field**, not array-of-structs: `fcal_0_x`
@@ -726,8 +737,9 @@ wrong rather than only that the final pose is bad.
 - **WiFi credentials are hardcoded** at the top of `tracker_esp32.ino` and will be committed with
   this repo. Move them to a gitignored header before this goes anywhere public.
 - **Host regression test.** `make -C firmware/host_test` synthesizes V1 emissions (width
-  offsets −14…+8 µs, drift, noise, single-base sensors, a single-base room) and checks the
-  decode chain end to end. It is outside the CubeIDE project on purpose (it has a `main()`).
+  offsets −14…+8 µs, drift, noise, single-base sensors, a single-base room, an injected
+  faulty sensor with a missing master sync + spurious second sync) and checks the decode
+  chain end to end, including role stability (no A/B flips). It is outside the CubeIDE project on purpose (it has a `main()`).
 - **The sensor arrays are coplanar.** See
   [above](#coplanarity-the-one-real-design-limitation). This is why the on-chip PnP was
   abandoned, and it is why orientation is the weakest part of the current fit even once the
