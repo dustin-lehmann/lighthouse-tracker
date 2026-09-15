@@ -8,9 +8,11 @@
  *  hivetracker/libsurvive style. The super-loop:
  *    - brings up the 5 TS4231 sensors in the background (poll()),
  *    - drains captured envelope edges, decodes sync/sweep pulses + OOTX,
- *    - identifies the two bases by OOTX serial (roleOf), computes calibrated
- *      sweep angles per sensor/base,
+ *    - resolves base identity per sensor (BaseTracker: TDM order in paired
+ *      cycles, OOTX serial in single-base cycles), decodes OOTX on every sensor,
+ *      computes phase-corrected sweep angles per sensor/base,
  *    - streams the raw per-sensor bearings (MsgAngles) for the host solver,
+ *    - streams each base's OOTX factory calibration (MsgBaseCal) for the host,
  *    - emits a 1 Hz status (MsgStatus + text) and blinks the LED heartbeat.
  *
  *  NOTE: the on-chip 6-DoF PnP / base-B fusion was removed (it diverged on the
@@ -30,6 +32,7 @@
 #include "tracking/lighthouse_sensor.h"
 #include "tracking/ootx_decoder.h"
 #include "tracking/base_station.h"
+#include "tracking/base_tracker.h"
 #include "communication/uart_communication.h"
 
 // Peripheral handles owned by main.c (C linkage, file-scope globals there).
@@ -43,38 +46,34 @@ extern "C" {
 static constexpr int NUM_SENSORS = 5;
 static TS4231 sensors[NUM_SENSORS];
 static LighthouseSensor decoders[NUM_SENSORS];
-static OOTXDecoder ootx[2];   // base A, base B -- fed from sensor 0's syncs
-static BaseStationInfo bases[2]; // parsed calibration per SYNC SLOT (0=first sync, 1=second)
+static BaseTracker tracker;     // base identity + OOTX calibration across all sensors
 static UART_communication comm;
 
-// --- stable base identity by OOTX serial -----------------------------------
-// Sync order alone is fragile: a base seen ALONE is always "first sync" -> A, so
-// the two lighthouses can both read as A depending on what the tracker faces.
-// The OOTX serial is the only per-base identity. A = master (its sync leads each
-// cycle); learn each base's serial at runtime, then tag angles by serial. Until
-// both serials are known we fall back to sync order.
-static uint32_t master_serial  = 0;       // serial of the base in role A (master)
-static uint32_t slave_serial   = 0;       // serial of the base in role B (slave)
-static uint32_t slot_serial[2] = { 0, 0 };// serial last decoded in each sync slot
-static uint32_t last_bothseen_ms = 0;     // last time a 2nd-sync (slave) was seen
-
-// Map a sync slot (0/1) to a logical role (0=A,1=B) via the learned serials.
-static int roleOf(int slot) {
-	uint32_t sn = slot_serial[slot & 1];
-	if (sn) {
-		if (slave_serial  && sn == slave_serial)  return 1;
-		if (master_serial && sn == master_serial) return 0;
-	}
-	return slot & 1;
-}
-
-// Calibrated sweep angle in millidegrees (0 if no measurement yet), for the text status.
-static long angle_mdeg(uint32_t dt_ticks, const BaseStationInfo &b, int axis) {
-	if (dt_ticks == 0) return 0;
-	float a = b.valid ? lighthouse_angle::calibratedAngleRad(dt_ticks, b.rotor[axis])
-	                  : lighthouse_angle::rawAngleRad(dt_ticks);
+// Calibrated sweep angle in millidegrees (0 if no recent measurement), for the text status.
+static long angle_mdeg(int sensor, int role, int axis, uint32_t now) {
+	float a = 0.0f;
+	if (!tracker.angle(sensor, role, axis, now, 1000, a)) return 0;
 	return (long)(a * 57295.7795f); // rad -> millidegrees
 }
+
+// Send one base's OOTX factory calibration to the host (MsgBaseCal).
+static void sendBaseCal(const BaseStationInfo &b) {
+	MsgBaseCal m;
+	m.serial     = b.id;
+	m.fw_version = b.fw;
+	m.mode       = b.mode;
+	m.role       = (b.id == tracker.roleSerial(0)) ? 0 : (b.id == tracker.roleSerial(1)) ? 1 : 0xFF;
+	for (int r = 0; r < 2; r++) {
+		m.phase[r]    = b.rotor[r].phase;
+		m.tilt[r]     = b.rotor[r].tilt;
+		m.curve[r]    = b.rotor[r].curve;
+		m.gibphase[r] = b.rotor[r].gibphase;
+		m.gibmag[r]   = b.rotor[r].gibmag;
+	}
+	comm.send(MsgType::BaseCal, &m, sizeof(m));
+}
+
+static const char *chanName(uint8_t c) { return c == 0 ? "master" : c == 1 ? "slave" : "solo"; }
 
 // How many decoded pulses to print for sensor 0 after it configures, so the
 // protocol can be eyeballed without flooding the link.
@@ -84,8 +83,6 @@ static const uint32_t PULSE_DEBUG_LIMIT = 80;
 // Generous for a slow robot: keeps a diode "in view" across a few missed sweeps
 // so all sensors that see both bases stay usable (host can drop stale ones).
 static const uint32_t FRESH_MS = 250;
-// Wall-clock of the last valid sweep per [sensor][base][axis] (for freshness).
-static uint32_t last_seen[NUM_SENSORS][2][2] = {};
 
 // Telemetry verbosity. Info = boot + transitions + base IDs only.
 // Bump to Debug for the detailed per-sensor/OOTX status, Trace for per-pulse.
@@ -167,6 +164,7 @@ void firmware() {
 	uint32_t last_status_ms = 0;
 	uint32_t pulse_dbg = 0;        // count of pulses printed for sensor 0
 	uint32_t last_angles_ms = 0;   // throttle MsgAngles so it doesn't flood the UART
+	uint32_t last_basecal_ms = 0;  // periodic MsgBaseCal
 
 	while (1) {
 		int watching = 0;
@@ -191,89 +189,73 @@ void firmware() {
 					was_watching[i] = true;
 					fail_logs[i] = 0;
 					decoders[i].reset();
-					if (i == 0) { ootx[0].reset(); ootx[1].reset(); }
+					tracker.resetSensor(i);
 					comm.infof("sensor %d CONFIGURED, capturing", i);
 				}
 				// Drain raw envelope edges into the per-sensor decoder.
 				while (sensors[i].popEdge(edge)) {
 					edge_count[i]++;
 					LighthouseSensor::Event ev = decoders[i].feedEdge(edge);
-
-						// Freshness: stamp when this sensor saw a resolved sweep.
-						if (ev.kind == LighthouseSensor::Kind::Sweep && ev.angle_valid)
-							last_seen[i][ev.base & 1][ev.axis & 1] = HAL_GetTick();
+					BaseTracker::Report rep = tracker.onEvent(i, ev, HAL_GetTick());
 
 					// Pulse-level debug for sensor 0 only (first PULSE_DEBUG_LIMIT).
 					if (i == 0 && ev.kind != LighthouseSensor::Kind::None &&
 					    pulse_dbg < PULSE_DEBUG_LIMIT) {
 						pulse_dbg++;
 						if (ev.kind == LighthouseSensor::Kind::Sync) {
-							comm.tracef("S0 SYNC  w=%luus code=%u axis=%u skip=%u data=%u base=%c",
+							comm.tracef("S0 SYNC  w=%luus code=%u axis=%u skip=%u data=%u slot=%u",
 							            (unsigned long)(ev.width_ticks / 100), ev.code,
-							            ev.axis, ev.skip, ev.data, (char)('A' + ev.base));
+							            ev.axis, ev.skip, ev.data, ev.base);
 						} else { // Sweep
 							if (ev.angle_valid)
-								comm.tracef("S0 SWEEP w=%luus base=%c axis=%u dt=%luus",
-								            (unsigned long)(ev.width_ticks / 100),
-								            (char)('A' + ev.base), ev.axis,
-								            (unsigned long)(ev.dt_ticks / 100));
+								comm.tracef("S0 SWEEP w=%luus slot=%u role=%u axis=%u dt=%luus",
+								            (unsigned long)(ev.width_ticks / 100), ev.base,
+								            (unsigned)ev.role, ev.axis, (unsigned long)(ev.dt_ticks / 100));
 							else
-								comm.tracef("S0 SWEEP w=%luus (no sync ref yet)",
+								comm.tracef("S0 SWEEP w=%luus (dropped: no sync ref / check failed / warm-up)",
 								            (unsigned long)(ev.width_ticks / 100));
 						}
 					}
 
-					// OOTX: feed sensor 0's per-base sync data bits.
-					if (i == 0 && ev.kind == LighthouseSensor::Kind::Sync && ev.base_valid) {
-						if (ev.base == 1) last_bothseen_ms = HAL_GetTick(); // 2nd sync => both bases visible now
-						OOTXDecoder::Result r = ootx[ev.base].addBit(ev.data);
-						if (r == OOTXDecoder::Result::FrameOK) {
-							BaseStationInfo &bs = bases[ev.base];
-							bool first = !bs.valid;
-							bs.parse(ootx[ev.base].payload(), ootx[ev.base].length());
-							// Learn stable A/B identity from the OOTX serial (A = master).
-							slot_serial[ev.base] = bs.id;
-							if (ev.base == 1) {                                  // a 2nd sync only exists when both seen => slave
-								if (slave_serial != bs.id) comm.infof("role B (slave) serial=%08lX", (unsigned long)bs.id);
-								slave_serial = bs.id;
-							} else if (HAL_GetTick() - last_bothseen_ms < 500) { // slot 0 while both seen => master
-								if (master_serial != bs.id) comm.infof("role A (master) serial=%08lX", (unsigned long)bs.id);
-								master_serial = bs.id;
-							}
-							if (first) {
-								// Raw payload hex (once) to verify field offsets.
-								const uint8_t *pl = ootx[ev.base].payload();
-								uint16_t pn = ootx[ev.base].length();
-								char hx[110];
-								int hn = 0;
-								for (uint16_t k = 0; k < pn && hn < (int)sizeof(hx) - 3; k++)
-									hn += snprintf(hx + hn, sizeof(hx) - hn, "%02X", pl[k]);
-								comm.debugf("BASE %c raw[%u]: %s", (char)('A' + ev.base), pn, hx);
+					if (rep.role_change)
+						comm.infof("roles: A(master)=%08lX B(slave)=%08lX",
+						           (unsigned long)tracker.roleSerial(0), (unsigned long)tracker.roleSerial(1));
 
-								// Dump full calibration once (floats as fixed-point x1e6).
-								comm.infof("BASE %c id=%08lX fw=0x%04X hw=%u mode=%u accel=%d,%d,%d",
-								            (char)('A' + ev.base), (unsigned long)bs.id, bs.fw,
-								            bs.hw, bs.mode, bs.accel[0], bs.accel[1], bs.accel[2]);
-								for (int r2 = 0; r2 < 2; r2++)
-									comm.debugf("  R%d phase=%ld tilt=%ld curve=%ld gibph=%ld gibmag=%ld (x1e6)",
-									            r2, (long)(bs.rotor[r2].phase * 1e6f),
-									            (long)(bs.rotor[r2].tilt * 1e6f),
-									            (long)(bs.rotor[r2].curve * 1e6f),
-									            (long)(bs.rotor[r2].gibphase * 1e6f),
-									            (long)(bs.rotor[r2].gibmag * 1e6f));
-							} else {
-								comm.debugf("OOTX base %c: id=%08lX frames=%lu",
-								            (char)('A' + ev.base), (unsigned long)bs.id,
-								            (unsigned long)ootx[ev.base].frames());
-							}
-						} else if (r == OOTXDecoder::Result::FrameBad) {
-							const uint8_t *p = ootx[ev.base].payload();
-							comm.debugf("OOTX base %c CRC FAIL len=%u rx=%08lX calc=%08lX b=%02X%02X%02X%02X%02X%02X",
-							            (char)('A' + ev.base), ootx[ev.base].length(),
-							            (unsigned long)ootx[ev.base].rxCrc(),
-							            (unsigned long)ootx[ev.base].calcCrc(),
-							            p[0], p[1], p[2], p[3], p[4], p[5]);
+					if (rep.frame_ok) {
+						const BaseStationInfo *bs = tracker.find(rep.serial);
+						if (bs && rep.new_base) {
+							// Raw payload hex (once per serial) to verify field offsets.
+							const uint8_t *pl = rep.decoder->payload();
+							uint16_t pn = rep.decoder->length();
+							char hx[110];
+							int hn = 0;
+							for (uint16_t k = 0; k < pn && hn < (int)sizeof(hx) - 3; k++)
+								hn += snprintf(hx + hn, sizeof(hx) - hn, "%02X", pl[k]);
+							comm.debugf("BASE %08lX raw[%u]: %s", (unsigned long)bs->id, pn, hx);
+
+							// Dump full calibration once (floats as fixed-point x1e6).
+							comm.infof("BASE id=%08lX fw=0x%04X hw=%u mode=%u accel=%d,%d,%d (S%u %s)",
+							           (unsigned long)bs->id, bs->fw, bs->hw, bs->mode,
+							           bs->accel[0], bs->accel[1], bs->accel[2], rep.sensor, chanName(rep.chan));
+							for (int r2 = 0; r2 < 2; r2++)
+								comm.debugf("  R%d phase=%ld tilt=%ld curve=%ld gibph=%ld gibmag=%ld (x1e6)",
+								            r2, (long)(bs->rotor[r2].phase * 1e6f),
+								            (long)(bs->rotor[r2].tilt * 1e6f),
+								            (long)(bs->rotor[r2].curve * 1e6f),
+								            (long)(bs->rotor[r2].gibphase * 1e6f),
+								            (long)(bs->rotor[r2].gibmag * 1e6f));
+							sendBaseCal(*bs);
+						} else if (bs) {
+							comm.tracef("OOTX S%u %s: id=%08lX frames=%lu", rep.sensor, chanName(rep.chan),
+							            (unsigned long)bs->id, (unsigned long)tracker.framesOk());
 						}
+					} else if (rep.frame_bad && rep.decoder) {
+						const uint8_t *p = rep.decoder->payload();
+						comm.debugf("OOTX S%u %s CRC FAIL len=%u rx=%08lX calc=%08lX b=%02X%02X%02X%02X%02X%02X",
+						            rep.sensor, chanName(rep.chan), rep.decoder->length(),
+						            (unsigned long)rep.decoder->rxCrc(),
+						            (unsigned long)rep.decoder->calcCrc(),
+						            p[0], p[1], p[2], p[3], p[4], p[5]);
 					}
 				}
 			} else if (was_watching[i]) {
@@ -287,37 +269,33 @@ void firmware() {
 		const uint32_t now = HAL_GetTick();
 
 		// ---- raw bearings (throttled ~20 Hz): the host solves the pose ----
-		if ((bases[0].valid || bases[1].valid) && (now - last_angles_ms >= 50)) {
+		if ((tracker.roleInfo(0) || tracker.roleInfo(1)) && (now - last_angles_ms >= 50)) {
 			last_angles_ms = now;
-			// Gather each sync slot's fresh sweeps, attributed to role A/B by serial.
-			float a0[NUM_SENSORS] = { 0 }, a1[NUM_SENSORS] = { 0 };
-			float b0[NUM_SENSORS] = { 0 }, b1[NUM_SENSORS] = { 0 };
-			uint8_t hvA[NUM_SENSORS] = { 0 }, hvB[NUM_SENSORS] = { 0 };
-			for (int s = 0; s < 2; s++) {
-				if (!bases[s].valid) continue;          // need this base's OOTX calibration
-				int role = roleOf(s);                   // 0=A,1=B (serial-based; falls back to s)
-				for (int i = 0; i < NUM_SENSORS; i++) {
-					// Phase-only here; the FULL Gen-1 calibration is applied on the PC
-					// (testable). calibratedAngles() is kept in base_station for reference.
-					float g0 = 0, g1 = 0; uint8_t hv = 0;
-					if (now - last_seen[i][s][0] < FRESH_MS) { g0 = lighthouse_angle::calibratedAngleRad(decoders[i].lastDt(s, 0), bases[s].rotor[0]); hv |= 1; }
-					if (now - last_seen[i][s][1] < FRESH_MS) { g1 = lighthouse_angle::calibratedAngleRad(decoders[i].lastDt(s, 1), bases[s].rotor[1]); hv |= 2; }
-					if (!hv) continue;
-					if (role == 0) { a0[i] = g0; a1[i] = g1; hvA[i] = hv; }
-					else           { b0[i] = g0; b1[i] = g1; hvB[i] = hv; }
-				}
-			}
 			MsgAngles ma; ma.t_ms = now;
-			ma.serialA = master_serial; ma.serialB = slave_serial;
+			ma.serialA = tracker.roleSerial(0); ma.serialB = tracker.roleSerial(1);
 			ma.haveA = 0; ma.haveB = 0;
 			for (int i = 0; i < NUM_SENSORS; i++) {
-				ma.aA0[i] = a0[i]; ma.aA1[i] = a1[i];
-				ma.aB0[i] = b0[i]; ma.aB1[i] = b1[i];
-				if ((hvA[i] & 3) == 3) ma.haveA |= (uint8_t)(1u << i);
-				if ((hvB[i] & 3) == 3) ma.haveB |= (uint8_t)(1u << i);
+				// Phase-only here; the FULL Gen-1 calibration is applied on the PC
+				// (from MsgBaseCal). calibratedAngles() is kept in base_station for reference.
+				float g[2][2] = { { 0, 0 }, { 0, 0 } };
+				uint8_t hv[2] = { 0, 0 };
+				for (int role = 0; role < 2; role++)
+					for (int axis = 0; axis < 2; axis++)
+						if (tracker.angle(i, role, axis, now, FRESH_MS, g[role][axis])) hv[role] |= (uint8_t)(1u << axis);
+				ma.aA0[i] = g[0][0]; ma.aA1[i] = g[0][1];
+				ma.aB0[i] = g[1][0]; ma.aB1[i] = g[1][1];
+				if (hv[0] == 3) ma.haveA |= (uint8_t)(1u << i);
+				if (hv[1] == 3) ma.haveB |= (uint8_t)(1u << i);
 			}
 			ma._pad = 0;
 			comm.send(MsgType::Angles, &ma, sizeof(ma));
+		}
+
+		// ---- factory calibration for the host, every 2 s per known role --------
+		if (now - last_basecal_ms >= 2000) {
+			last_basecal_ms = now;
+			for (int role = 0; role < 2; role++)
+				if (const BaseStationInfo *bs = tracker.roleInfo(role)) sendBaseCal(*bs);
 		}
 
 		// ---- 1 Hz status: per-sensor watching/edges + decode + OOTX + binary Status
@@ -336,47 +314,45 @@ void firmware() {
 				(unsigned long)(htim2.Instance->CNT),
 				(unsigned long)comm.txDropped());
 
-			// Decoded view per sensor: which bases are seen + last sweep timing.
+			// Decoded view per sensor: pulse counts, cross-check failures, selected sync
+			// window center per slot (0.1 us), last sweep timing per ROLE, solo identity.
 			for (int i = 0; i < NUM_SENSORS; i++) {
 				if (!sensors[i].isWatching()) continue;
+				const LighthouseSensor &d = decoders[i];
 				comm.statusf(
-					"dec S%d | A sw=%lu dt0=%luus dt1=%luus | B sw=%lu dt0=%luus dt1=%luus",
-					i,
-					(unsigned long)decoders[i].baseSweeps(0),
-					(unsigned long)(decoders[i].lastDt(0, 0) / 100),
-					(unsigned long)(decoders[i].lastDt(0, 1) / 100),
-					(unsigned long)decoders[i].baseSweeps(1),
-					(unsigned long)(decoders[i].lastDt(1, 0) / 100),
-					(unsigned long)(decoders[i].lastDt(1, 1) / 100));
+					"dec S%d sy=%lu sw=%lu rej=%lu bad=%lu c0=%lu.%lu/%lu.%luus lk=%d%d | A %lu/%luus B %lu/%luus solo=%08lX",
+					i, (unsigned long)d.syncs(), (unsigned long)d.sweeps(),
+					(unsigned long)d.rejectedPulses(), (unsigned long)d.inconsistentCycles(),
+					(unsigned long)(d.syncCenterUs10(0) / 10), (unsigned long)(d.syncCenterUs10(0) % 10),
+					(unsigned long)(d.syncCenterUs10(1) / 10), (unsigned long)(d.syncCenterUs10(1) % 10),
+					d.syncLocked(0), d.syncLocked(1),
+					(unsigned long)(tracker.lastDt(i, 0, 0) / 100), (unsigned long)(tracker.lastDt(i, 0, 1) / 100),
+					(unsigned long)(tracker.lastDt(i, 1, 0) / 100), (unsigned long)(tracker.lastDt(i, 1, 1) / 100),
+					(unsigned long)tracker.soloSerial(i));
 			}
 
 			// Calibrated angles for sensor 0 (millidegrees; ax0/ax1 = the two rotors).
 			comm.statusf("ang S0 | A ax0=%ldmd ax1=%ldmd | B ax0=%ldmd ax1=%ldmd",
-				angle_mdeg(decoders[0].lastDt(0, 0), bases[0], 0),
-				angle_mdeg(decoders[0].lastDt(0, 1), bases[0], 1),
-				angle_mdeg(decoders[0].lastDt(1, 0), bases[1], 0),
-				angle_mdeg(decoders[0].lastDt(1, 1), bases[1], 1));
+				angle_mdeg(0, 0, 0, now), angle_mdeg(0, 0, 1, now),
+				angle_mdeg(0, 1, 0, now), angle_mdeg(0, 1, 1, now));
 
-			comm.statusf("ootx A: pre=%lu len=%u lrej=%lu fr=%lu crcerr=%lu id=%08lX",
-				(unsigned long)ootx[0].preambles(), ootx[0].lastRawLen(),
-				(unsigned long)ootx[0].lenRejects(), (unsigned long)ootx[0].frames(),
-				(unsigned long)ootx[0].crcErrors(), (unsigned long)ootx[0].baseId());
-			comm.statusf("ootx B: pre=%lu len=%u lrej=%lu fr=%lu crcerr=%lu id=%08lX",
-				(unsigned long)ootx[1].preambles(), ootx[1].lastRawLen(),
-				(unsigned long)ootx[1].lenRejects(), (unsigned long)ootx[1].frames(),
-				(unsigned long)ootx[1].crcErrors(), (unsigned long)ootx[1].baseId());
+			comm.statusf("ootx: ok=%lu crcerr=%lu bases=%d A=%08lX%s B=%08lX%s soloDrop=%lu",
+				(unsigned long)tracker.framesOk(), (unsigned long)tracker.framesBad(), tracker.numBases(),
+				(unsigned long)tracker.roleSerial(0), tracker.roleInfo(0) ? "(cal)" : "",
+				(unsigned long)tracker.roleSerial(1), tracker.roleInfo(1) ? "(cal)" : "",
+				(unsigned long)tracker.droppedSolo());
 
 			// ---- binary Status (1 Hz): base IDs + error counters (no on-chip pose) ----
 			{
 				MsgStatus st;
 				st.uptime_ms = now;
-				st.baseA_id = master_serial ? master_serial : bases[0].id; // role A (serial-stable)
-				st.baseB_id = slave_serial  ? slave_serial  : bases[1].id; // role B
+				st.baseA_id = tracker.roleSerial(0); // role A (master)
+				st.baseB_id = tracker.roleSerial(1); // role B (slave)
 				st.baseB_in_A.q.w = 1; st.baseB_in_A.q.x = 0; st.baseB_in_A.q.y = 0; st.baseB_in_A.q.z = 0;
 				st.baseB_in_A.t.x = 0; st.baseB_in_A.t.y = 0; st.baseB_in_A.t.z = 0; // unused (host solves)
 				uint8_t flags = 0;
-				if (bases[0].valid) flags |= FLAG_BASEA_OOTX;
-				if (bases[1].valid) flags |= FLAG_BASEB_OOTX;
+				if (tracker.roleInfo(0)) flags |= FLAG_BASEA_OOTX;
+				if (tracker.roleInfo(1)) flags |= FLAG_BASEB_OOTX;
 				st.flags = flags;
 				st.convention = 0;
 				st._reserved = 0;

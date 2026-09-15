@@ -32,6 +32,7 @@ enum class MsgType : uint8_t {
 	Sample     = 0x10, // MsgSample  : high-rate pose + status
 	Status     = 0x11, // MsgStatus  : low-rate system info
 	Angles     = 0x12, // MsgAngles  : per-solve raw bearings (off-board solving / debug)
+	BaseCal    = 0x13, // MsgBaseCal : one base station's OOTX factory calibration
 	// --- config (host -> STM32) ---
 	SetBaseB   = 0x20, // MsgPose    : base B pose in base A frame
 	SetWorldA  = 0x21, // MsgPose    : base A pose in world frame (enables world output)
@@ -101,6 +102,24 @@ struct MsgAngles {
 	uint16_t _pad;
 };
 
+// host <- STM32, on every new/changed OOTX frame and every ~2 s per role.
+// The base station's factory calibration exactly as decoded from OOTX, so the
+// host does not need a hardcoded per-serial table. '<IHBB10f'
+//   fields: serial, fw_version, mode (0xFF = not sent), role (0=A,1=B,0xFF=none),
+//           phase0, phase1, tilt0, tilt1, curve0, curve1, gibphase0, gibphase1,
+//           gibmag0, gibmag1          (rotor 0 / rotor 1)
+struct MsgBaseCal {
+	uint32_t serial;
+	uint16_t fw_version;
+	uint8_t  mode;
+	uint8_t  role;
+	float    phase[2];
+	float    tilt[2];
+	float    curve[2];
+	float    gibphase[2];
+	float    gibmag[2];
+};
+
 #pragma pack(pop)
 
 #ifdef __cplusplus
@@ -108,6 +127,7 @@ static_assert(sizeof(MsgPose) == 28, "MsgPose must be packed to 28 bytes");
 static_assert(sizeof(MsgSample) == 42, "MsgSample must be packed to 42 bytes");
 static_assert(sizeof(MsgStatus) == 52, "MsgStatus must be packed to 52 bytes");
 static_assert(sizeof(MsgAngles) == 96, "MsgAngles must be packed to 96 bytes");
+static_assert(sizeof(MsgBaseCal) == 48, "MsgBaseCal must be packed to 48 bytes");
 #endif
 
 #endif /* FIRMWARE_COMMUNICATION_MESSAGES_H_ */

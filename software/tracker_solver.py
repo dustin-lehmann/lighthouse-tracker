@@ -61,8 +61,10 @@ VIZ_CFG_PATH = "viz_config.yaml"
 # --- Gen-1 angle calibration (applied on the PC, libsurvive model) ----------
 # Removes the per-base distortion (phase already removed by the STM32; we re-add
 # it and undo the full tilt/curve/gibbous). Per-base factory cal, keyed by OOTX
-# serial (matches the STM32's streamed serialA/serialB). Pulled from libsurvive's
-# config on rivendell. Each value is [rotor0, rotor1].
+# serial (matches the STM32's streamed serialA/serialB). Each value is [rotor0, rotor1].
+# LIVE values arrive from the tracker ("vive-tracker-basecal/1", decoded from each
+# base's own OOTX stream) and replace these entries; the table below (pulled from
+# libsurvive's config on rivendell) is only a fallback until a base has been heard.
 APPLY_CALIB = True        # set False to compare against phase-only
 MEAS_SIGN   = -1.0         # firmware sweep-angle sign vs libsurvive; flip to -1.0 if gap worsens
 CALIB = {
@@ -236,6 +238,19 @@ def correct_pair(s0, s1, cal):
     return bx, by
 
 
+def update_calibration(msg):
+    """Take a base's OOTX factory calibration from the tracker (replaces CALIB entry)."""
+    try:
+        serial = int(msg["serial"], 16)
+        cal = {k: [float(msg[k][0]), float(msg[k][1])] for k in ("phase", "tilt", "curve", "gibpha", "gibmag")}
+    except (KeyError, ValueError, TypeError, IndexError):
+        return
+    if CALIB.get(serial) != cal:
+        src = "updated" if serial in CALIB else "new"
+        CALIB[serial] = cal
+        print(f"calibration {src} from OOTX: base {serial:08X} role={msg.get('role', '?')} mode={msg.get('mode')}")
+
+
 def apply_calibration(msg):
     """Return a copy of msg with aA*/aB* replaced by distortion-corrected bearings."""
     if not APPLY_CALIB:
@@ -345,6 +360,8 @@ def net_thread():
                         _state["bases"]["B"] = pose_to_Rt(B)
             elif sch == "vive-tracker-angles/1":
                 solve(msg)
+            elif sch == "vive-tracker-basecal/1":
+                update_calibration(msg)
 
 
 # --- network out (optional pose broadcast) ----------------------------------

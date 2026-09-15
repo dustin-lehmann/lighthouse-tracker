@@ -27,7 +27,7 @@ static float half_to_float(uint16_t h) {
 }
 
 bool BaseStationInfo::parse(const uint8_t *p, uint16_t len) {
-	if (len < 33) return false;
+	if (len < 31) return false;   // protocol v4/v5: 31 bytes, v6: 33 bytes
 	auto u16 = [&](int o) { return (uint16_t)(p[o] | (p[o + 1] << 8)); };
 	auto f16 = [&](int o) { return half_to_float(u16(o)); };
 
@@ -48,7 +48,8 @@ bool BaseStationInfo::parse(const uint8_t *p, uint16_t len) {
 	rotor[0].gibphase = f16(23);  rotor[1].gibphase = f16(25);
 	rotor[0].gibmag   = f16(27);  rotor[1].gibmag   = f16(29);
 
-	mode = p[31];
+	mode   = (len >= 33) ? p[31] : 0xFF;
+	faults = (len >= 33) ? p[32] : 0;
 	valid = true;
 	return true;
 }

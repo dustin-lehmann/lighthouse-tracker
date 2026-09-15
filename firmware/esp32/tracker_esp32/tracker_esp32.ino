@@ -52,7 +52,7 @@ static const uint32_t SMP_PRINT_MS = 1000; // terminal Sample print throttle (0 
 
 enum : uint8_t {
   MSG_DEBUG = 0x01, MSG_INIT = 0x02, MSG_LOGSTATUS = 0x03,
-  MSG_SAMPLE = 0x10, MSG_STATUS = 0x11, MSG_ANGLES = 0x12,
+  MSG_SAMPLE = 0x10, MSG_STATUS = 0x11, MSG_ANGLES = 0x12, MSG_BASECAL = 0x13,
   MSG_SET_BASEB = 0x20, MSG_SET_WORLDA = 0x21,
 };
 static const uint8_t FRAME_SYNC0 = 0xAA, FRAME_SYNC1 = 0x55;
@@ -75,6 +75,11 @@ struct MsgAngles {
   float aA0[5], aA1[5], aB0[5], aB1[5];
   uint8_t haveA, haveB; uint16_t _pad;
 };
+// One base station's OOTX factory calibration (mirrors messages.h MsgBaseCal, 48 B).
+struct MsgBaseCal {
+  uint32_t serial; uint16_t fw_version; uint8_t mode, role;   // role 0=A 1=B 0xFF=none
+  float phase[2], tilt[2], curve[2], gibphase[2], gibmag[2];
+};
 #pragma pack(pop)
 
 static const size_t MAX_PAYLOAD = 256;
@@ -90,6 +95,8 @@ static MsgSample g_sample; static bool g_haveSample = false; static uint32_t g_l
 static MsgStatus g_status; static bool g_haveStatus = false; static uint32_t g_lastStatusMs = 0;
 static MsgAngles g_angles; static volatile uint32_t g_anglesSeq = 0; static uint32_t g_lastAnglesMs = 0;
 static volatile uint32_t g_sampleSeq = 0, g_statusSeq = 0;
+static const int CAL_SLOTS = 4;                            // latest calibration per base serial
+static MsgBaseCal g_cal[CAL_SLOTS]; static volatile uint32_t g_calSeq[CAL_SLOTS] = { 0 };
 static IPAddress g_pcIP; static bool g_havePC = false;   // captured from the survey sender
 
 // Last survey relayed to the STM32 (written + read in loop context only).
@@ -234,6 +241,32 @@ static void forwardAngles() {
   g_udp.endPacket();
 }
 
+// Forward each base's OOTX factory calibration to the PC solver as JSON/UDP, so
+// the host uses the values the base stations broadcast instead of a hardcoded
+// per-serial table. Same destination/port as the angles.
+static void forwardBaseCal() {
+  static uint32_t lastSeq[CAL_SLOTS] = { 0 };
+  if (WiFi.status() != WL_CONNECTED) return;
+  for (int k = 0; k < CAL_SLOTS; k++) {
+    if (g_calSeq[k] == lastSeq[k]) continue;
+    lastSeq[k] = g_calSeq[k];
+    MsgBaseCal c = g_cal[k];                       // snapshot (vs. event task)
+    JsonDocument d;
+    d["schema"] = "vive-tracker-basecal/1";
+    char hx[9]; snprintf(hx, sizeof(hx), "%08lX", (unsigned long)c.serial); d["serial"] = hx;
+    d["fw"] = c.fw_version; d["mode"] = c.mode;
+    if (c.role == 0) d["role"] = "A"; else if (c.role == 1) d["role"] = "B";
+    JsonArray ph = d["phase"].to<JsonArray>(), ti = d["tilt"].to<JsonArray>(), cu = d["curve"].to<JsonArray>();
+    JsonArray gp = d["gibpha"].to<JsonArray>(), gm = d["gibmag"].to<JsonArray>();
+    for (int r = 0; r < 2; r++) { ph.add(c.phase[r]); ti.add(c.tilt[r]); cu.add(c.curve[r]); gp.add(c.gibphase[r]); gm.add(c.gibmag[r]); }
+    String out; serializeJson(d, out);
+    IPAddress dst = g_havePC ? g_pcIP : IPAddress(255, 255, 255, 255);
+    g_udp.beginPacket(dst, ANGLES_PORT);
+    g_udp.write((const uint8_t *)out.c_str(), out.length());
+    g_udp.endPacket();
+  }
+}
+
 // Bring UDP + the web server up when WiFi connects, drop them when the link is
 // lost, and nudge a reconnect periodically. Non-blocking; auto-reconnect does the rest.
 static void wifiTick() {
@@ -273,6 +306,11 @@ static void handleFrame() {
     g_haveStatus = true; g_lastStatusMs = millis(); g_statusSeq++;
   } else if (fType == MSG_ANGLES && fLen == sizeof(MsgAngles)) {
     memcpy(&g_angles, fPay, sizeof(g_angles)); g_anglesSeq++; g_lastAnglesMs = millis();
+  } else if (fType == MSG_BASECAL && fLen == sizeof(MsgBaseCal)) {
+    uint32_t sn; memcpy(&sn, fPay, sizeof(sn));
+    int k = 0;                                        // same serial, else first empty, else slot 0
+    for (int i = 0; i < CAL_SLOTS; i++) { if (g_cal[i].serial == sn) { k = i; break; } if (g_cal[i].serial == 0) { k = i; break; } }
+    memcpy(&g_cal[k], fPay, sizeof(MsgBaseCal)); g_calSeq[k]++;
   } else {
     txtStr("[unhandled frame]\n");
   }
@@ -594,6 +632,7 @@ void loop() {
   wifiTick();             // keep WiFi/UDP/HTTP up
   pollSurvey();           // network survey -> SetWorldA/SetBaseB -> STM32
   forwardAngles();        // raw bearings -> PC solver (UDP)
+  forwardBaseCal();       // OOTX factory calibration -> PC solver (UDP)
   g_http.handleClient();  // serve the dashboard
 
   static uint32_t lastLed = 0;

@@ -31,6 +31,13 @@ yaw, hardcoded per-serial `CALIB`) are enumerated under "Known gaps" in `README.
 that before touching the solver, and do not "fix" the firmware decode to chase a symptom
 that lives downstream of it.
 
+The decode layer was reworked after a protocol review found real defects in it (sync width
+decoded against a fixed reference → axis/skip flips depending on pulse width; sweep timed at
+the rising edge; per-sensor sync slots mapped through one global base table; OOTX only from
+sensor 0; calibration hardcoded on the PC). Those fixes are covered by
+`firmware/host_test` (run `make -C firmware/host_test` after touching `tracking/`) but are
+**not yet verified on hardware**.
+
 ## The one architectural fact to hold onto
 
 **Pose solving happens on the PC, not on the tracker.** The STM32 decodes and streams
@@ -67,6 +74,10 @@ the dead path should be removed or revived.
   all three.
 - The STM32 and ESP32 targets are otherwise decoupled: different toolchains, no shared
   source.
+- `tracking/lighthouse_sensor`, `ootx_decoder`, `base_station` and `base_tracker` are HAL-free
+  on purpose so the host test can compile them. Keep HAL calls in `firmware.cpp`.
+- `tracking/base_tracker.cpp` is a newer file: if CubeIDE reports undefined references to
+  `BaseTracker`, refresh the project (F5).
 - The firmware pin map is **v1-board specific** and hardcoded in `firmware.cpp`. The
   `_top` board uses different pins (README has both tables).
 

@@ -19,15 +19,21 @@ more tracker board and nothing else. See
 >
 > **Working.** All five TS4231 sensors configure and capture. The Lighthouse V1
 > sync/sweep protocol decodes. Both base stations are identified by their OOTX serial
-> and their factory calibration is parsed — and those OOTX frames pass CRC32, which is
-> strong evidence that the pulse decoding and the axis/data/skip bit assignment are
-> right. Calibrated per-diode bearings stream to the PC at ~20 Hz.
+> and their factory calibration is parsed, and OOTX frames pass CRC32 on the bench.
+> Calibrated per-diode bearings stream to the PC at ~20 Hz.
+>
+> **Decoder reworked, not yet verified on hardware.** A protocol review found that a
+> passing OOTX CRC did *not* prove the decode correct: sync widths were decoded against a
+> fixed reference (axis/skip bits flip depending on pulse width, i.e. on distance), sweeps
+> were timed at the rising edge, diodes that see only one base were attributed to the
+> wrong base, OOTX came from sensor 0 only and the PC calibration was hardcoded. These are
+> fixed and covered by `make -C firmware/host_test`; see the V1 protocol notes under
+> [Firmware](#firmware).
 >
 > **Not working.** `software/tracker_solver.py` produces a pose, but it is **not correct
-> or stable enough to use**. Because the decode layer is CRC-verified, the fault is
-> almost certainly downstream of it — in the angle→ray convention, the base-station
-> survey, or the body-frame definition. The concrete suspects are listed under
-> [Known gaps](#known-gaps); that is the place to start work.
+> or stable enough to use**. Part of the cause may have been the decoder defects above;
+> the downstream suspects (angle→ray convention, base-station survey, body-frame
+> definition) are still open and listed under [Known gaps](#known-gaps).
 >
 > The `bilbo_lighthouse_tracker_v1` board is the reference target for the firmware; the
 > larger `_top` board is laid out but has no firmware yet.
@@ -420,17 +426,20 @@ firmware/tracking/lighthouse_sensor.{h,cpp}
                                           pairs edges by DURATION (short = pulse, long =
                                           gap — self-syncing, survives a dropped edge),
                                           classifies sync vs sweep, decodes the sync's
-                                          {skip, data, axis} bits, assigns base A/B,
-                                          computes sync→sweep dt
-        │ sync data bits             │ dt per (base, axis)
+                                          {skip, data, axis} bits against a TRACKED width
+                                          lattice, cross-checks skip/axis per cycle,
+                                          times sweeps at the pulse CENTER, labels each
+                                          sweep master/slave (2 syncs) or solo (1 sync)
+        │ OOTX bits per channel      │ dt per (slot, axis) + role
         ▼                            ▼
-firmware/tracking/ootx_decoder.{h,cpp}   firmware/tracking/base_station.{h,cpp}
-  bit stream → frame → CRC32 →             parses the 33-byte OOTX payload into per-rotor
-  base serial + 33-byte payload            factory calibration; dt → calibrated angle
-        ▼                            ▼
-firmware/firmware.cpp                     owns 5 sensors + 2 OOTX decoders + 2 base infos;
-                                          identifies bases by SERIAL (not sync order);
-                                          streams MsgAngles ~20 Hz + MsgStatus 1 Hz;
+firmware/tracking/base_tracker.{h,cpp}   identity + calibration across ALL sensors:
+  3 OOTX streams per sensor (master/slave/solo) → ootx_decoder (CRC32) → base_station
+  (per-rotor factory calibration, stored by SERIAL); role A = master, B = slave; solo
+  sweeps attributed via that sensor's own OOTX serial, otherwise dropped
+        ▼
+firmware/firmware.cpp                     owns 5 sensors + BaseTracker;
+                                          streams MsgAngles ~20 Hz, MsgBaseCal (new base
+                                          + every 2 s), MsgStatus 1 Hz;
                                           LED heartbeat (fast = ≥1 sensor watching)
 ```
 
@@ -460,6 +469,7 @@ Payloads are packed little-endian structs; the header comments carry the matchin
 | `Sample` 0x10 | →host | `MsgSample` | `<I3f4fBBHHBBBB` | solved pose + per-diode masks | **no** (pose moved to PC) |
 | `Status` 0x11 | →host | `MsgStatus` | `<III` `<7f` `BBH` `II` | 1 Hz: base serials, flags, drop counters | yes |
 | `Angles` 0x12 | →host | `MsgAngles` | `<3I20fBBH` | 5 sensors × 2 bases × 2 rotors, calibrated (rad) | yes |
+| `BaseCal` 0x13 | →host | `MsgBaseCal` | `<IHBB10f` | one base's OOTX factory calibration (serial, fw, mode, role, phase/tilt/curve/gibphase/gibmag × 2 rotors); ESP32 forwards it as JSON `vive-tracker-basecal/1` on UDP :8052 | yes |
 | `SetBaseB` 0x20 | host→ | `MsgPose` | `<7f` | base B pose in base-A frame | **no handler** |
 | `SetWorldA` 0x21 | host→ | `MsgPose` | `<7f` | base A pose in world frame | **no handler** |
 
@@ -476,23 +486,39 @@ them and they are the natural interface if on-chip solving ever returns.
 - Sync pulse width encodes `code = skip*4 + data*2 + axis`: **bit0 = axis** (which rotor),
   **bit1 = data** (the OOTX bit), **bit2 = skip** (this base sits out this cycle). Swapping
   axis and data silently breaks OOTX.
+- **Do not decode sync widths against a fixed reference.** Nominal lengths
+  `62.5 + code·10.417 µs` are *maxima* (nairol); the real pulse lies in the 10.4 µs window
+  below, and the width seen through a TS4231 also shifts with distance/incidence (and may be
+  stretched). Rounding around a fixed value is up to half a step wrong, which flips the
+  **axis** bit (for some codes skip/data too) for every pulse in half of each window — while
+  OOTX can still pass CRC at bench distance. `LighthouseSensor` tracks the width lattice
+  phase continuously and resolves the code-0 step index from evidence (codes outside 0..7;
+  single-sync cycles with a sweep must be skip=0). Sweeps are dropped when the cycle fails a
+  cross-check (skips equal in a 2-sync cycle; same axis in consecutive sweeping cycles).
+- **Time the sweep at the pulse center** (`start + width/2`), not the rising edge: the laser
+  plane has finite thickness, so the edge is early by width/2 (10–30 µs pulses → 6–17 mm at
+  3 m), and the width varies with pose so calibration cannot absorb it.
 - Two synced bases (modes `b`/`c`) emit sync A then sync B ~400 µs apart. Both must be
   optically synced or sync-cabled; two bases both in mode `A` will not decode.
-- **Base identity comes from the OOTX serial, not from sync order.** A base seen *alone* is
-  always the "first sync" and would read as A, so sync order flips depending on what the
-  tracker faces. The firmware learns each serial at runtime (slave from the 2nd sync, master
-  from slot 0 while both are visible), keeps **A = master**, and falls back to sync order
-  until the serials are known.
+- **Base identity is per sensor.** Sync *slots* are per sensor: a sensor that sees only the
+  slave calls it slot 0 — the index another sensor uses for the master. One global slot→base
+  table therefore files that sensor's sweeps (and calibration) under the wrong base.
+  `BaseTracker` resolves it per sensor: in a 2-sync cycle slot 0 = master = **A**, slot 1 =
+  slave = **B** (TDM order, certain); in a 1-sync cycle the sensor decodes that base's own
+  OOTX stream and uses its serial (a ~400 µs sync phase jump restarts that identity).
+  Unidentified solo sweeps are dropped, never guessed. OOTX is decoded on every sensor.
 - The sweep belongs to the base whose sync had `skip == 0`; the angle is proportional to
-  `sweep_t − that base's sync_t`.
+  `sweep_center − that base's sync_t`, and must fall in the 1000–7000 µs window.
 - **The 33-byte OOTX payload is interleaved per field**, not array-of-structs: `fcal_0_x`
   then `fcal_1_x` for phase(6/8), tilt(10/12), curve(16/18), gibphase(23/25), gibmag(27/29);
   unlock@14, hw@15, accel@20-22, mode@31, faults@32. CRC32 poly 0xEDB88320; floats are
-  IEEE-754 half precision.
+  IEEE-754 half precision. Protocol v4/v5 blocks are 31 bytes (no mode/faults) and are
+  accepted.
 - Nominal angle: 60 Hz rotor, on-axis sweep ≈ 4000 µs after sync →
   `angle_rad = (dt_ticks − 400000) · 2π·60/100e6`, minus the per-rotor `phase`. The firmware
   applies phase only; the **full tilt/curve/gibbous correction is applied on the PC**, where
-  it is testable (`software/tracker_solver.py`, `CALIB`).
+  it is testable (`software/tracker_solver.py`). The PC takes the calibration values from
+  `MsgBaseCal` (live OOTX); the `CALIB` table there is only a fallback.
 - The two bench base stations: `EA0E39C9` (mode b) and `F9AEECB4` (mode c), firmware 0x6D06.
 
 #### Build and flash
@@ -656,16 +682,22 @@ listed roughly in the order worth checking, and they are not mutually exclusive.
    saying the PC solver handles it instead. Confirm that is actually true end to end, and
    that the fix is not being applied twice or not at all.
 4. **A/B correspondence.** `SetWorldA` must carry the pose of the base the firmware calls
-   A. The firmware reports `baseA_id` in `Status`; the host picks A/B by `base_A_name` /
-   `base_B_name` in `config.json`. If those disagree, the two rays are swapped and the
-   intersection is meaningless. One-time static check.
+   A (= the TDM master, mode `b`). The firmware reports `baseA_id` in `Status`; the host picks
+   A/B by `base_A_name` / `base_B_name` in `config.json`. If those disagree, the two rays are
+   swapped and the intersection is meaningless. One-time static check. (The *per-sensor*
+   A/B mix-up for diodes that see only one base is fixed in the firmware, see protocol notes.)
 5. **Body-frame yaw, 90°.** See the next item — this one biases orientation rather than
    position, so it will not explain a bad position fix, but it will corrupt the Kabsch
    orientation.
-6. **Gen-1 angle calibration.** `CALIB` in `tracker_solver.py` is hardcoded per OOTX
-   serial, copied from a libsurvive config on `rivendell`. If the base stations in use are
-   not those two serials (`3926800841`, `4188990644`), the calibration silently does not
-   apply. `MEAS_SIGN` is likewise a guess that flips the sweep-angle sign.
+6. **Gen-1 angle calibration.** The calibration values now come from the base stations
+   themselves (`MsgBaseCal` → `vive-tracker-basecal/1` → `update_calibration`); the hardcoded
+   `CALIB` table is only a fallback. `MEAS_SIGN` is still a guess that flips the sweep-angle
+   sign — verify it.
+7. **Decoder fixes are simulation-verified only.** Sync-width lattice tracking, sweep-center
+   timing, per-sensor identity and OOTX-on-all-sensors pass `firmware/host_test` but have not
+   run on the board yet. First bring-up check: `dec S*` status lines — `c0` (tracked code-0
+   window center, ~52–68 µs expected), `lk=11` (locked), `bad` (cross-check failures should
+   stay near 0), and `ootx: ok` rising on all watching sensors.
 
 A useful bisection: `software/solve_from_angles.py` triangulates from the same streams but
 prints the per-diode breakdown and the convention search, so you can see *which* stage goes
@@ -693,6 +725,9 @@ wrong rather than only that the final pose is bad.
   `uartCommOnIrq(&huart6)` in `Core/Src/stm32f4xx_it.c`.
 - **WiFi credentials are hardcoded** at the top of `tracker_esp32.ino` and will be committed with
   this repo. Move them to a gitignored header before this goes anywhere public.
+- **Host regression test.** `make -C firmware/host_test` synthesizes V1 emissions (width
+  offsets −14…+8 µs, drift, noise, single-base sensors, a single-base room) and checks the
+  decode chain end to end. It is outside the CubeIDE project on purpose (it has a `main()`).
 - **The sensor arrays are coplanar.** See
   [above](#coplanarity-the-one-real-design-limitation). This is why the on-chip PnP was
   abandoned, and it is why orientation is the weakest part of the current fit even once the
