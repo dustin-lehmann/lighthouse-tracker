@@ -1,0 +1,100 @@
+# .gitignore for STM32 Makefile projects
+# Ignore build outputs, temporary files, editors/IDEs and tool artifacts
+
+# === Build artifacts ===
+/docs/doxygen/
+/build/**
+/bin/
+/obj/
+/out/
+/Debug/
+/Release/
+
+# Compiled objects, binaries, maps, listings
+*.o
+*.obj
+*.d      # dependency files created by GCC -M
+*.dmp
+*.elf
+*.axf
+*.map
+*.hex
+*.bin
+*.srec
+*.lst
+*.sym
+*.lib
+*.a
+
+# Static analysis / intermediate caches
+*.gcda
+*.gcno
+*.gcov
+
+# Linker scripts / generated linker files (if you generate them during build)
+*.ld.generated
+*.ld.tab
+
+# Archive / packaging
+*.zip
+*.tar
+*.tar.gz
+
+# === IDEs / Editors ===
+.vscode/
+.idea/
+*.sublime-workspace
+*.sublime-project
+*.swp
+*~ 
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Keil / IAR / STM32CubeIDE project files (ignore if you don't track IDE project files)
+*.uvproj*
+*.uvopt*
+*.ewp
+*.eww
+.metadata/
+.settings/
+
+# CubeMX backup files (do NOT ignore .ioc if you want CubeMX project tracked)
+*.ioc.bak
+*.mxproject
+
+# OpenOCD / flash logs
+openocd.log
+st-flash.log
+*.log
+*.stm32env
+
+# Temporary files, backups
+*.tmp
+*.temp
+*.bak
+*.orig
+
+# Secrets/keys (if any)
+*.pem
+*.key
+*.crt
+
+# Node/Python/tooling artifacts (if present)
+node_modules/
+.env
+.env.*.local
+.Python
+venv/
+.venv/
+
+# Explicitly keep launch.json for swo config
+!.vscode/launch.json
+
+# Don't keep automatically generated STM32Make.make file
+STM32Make.make
+
+# Keep repository clean: explicitly allow important project files
+# (Uncomment if you want examples tracked)
+# !/README.md
+# !/LICENSE
