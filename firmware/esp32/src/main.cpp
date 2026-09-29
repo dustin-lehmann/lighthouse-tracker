@@ -1,5 +1,5 @@
 /*
- * tracker_esp32.ino
+ * main.cpp (converted from tracker_esp32.ino)
  *
  *  UART <-> USB bridge + WiFi survey receiver + web dashboard for the Vive tracker.
  *
@@ -24,6 +24,7 @@
  *  (Must match firmware/communication/messages.h)
  */
 
+#include <Arduino.h>
 #include <math.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
@@ -32,13 +33,16 @@
 #include <ArduinoJson.h>
 
 // ---- WiFi / survey reception ----------------------------------------------
-static const char *WIFI_SSID = "bilbolab";
-static const char *WIFI_PASS = "bilbobeutlin";
+// static const char *WIFI_SSID = "bilbonet";
+// static const char *WIFI_PASS = "bilbobeutlin";
+static const char *WIFI_SSID = "LighthouseAP";
+static const char *WIFI_PASS = "MEjaqECc";
 static const char *MDNS_HOST = "tracker";         // dashboard at http://tracker.local/
 static const uint16_t SURVEY_PORT = 8051;         // must match viz_config.yaml network.port
 static const uint16_t ANGLES_PORT = 8052;         // raw bearings forwarded here (PC solver listens)
 static const float TESTBED_M = 3.0f;              // map extent (square, metres)
 static WiFiUDP g_udp;
+static bool g_udpReady = false;
 static WebServer g_http(80);
 static uint8_t g_udpBuf[1024];
 
@@ -82,6 +86,12 @@ struct MsgBaseCal {
 };
 #pragma pack(pop)
 
+// Keep these mirrors locked to tracker_stm32/firmware/communication/messages.h.
+static_assert(sizeof(MsgSample) == 42, "MsgSample wire layout mismatch");
+static_assert(sizeof(MsgStatus) == 52, "MsgStatus wire layout mismatch");
+static_assert(sizeof(MsgAngles) == 96, "MsgAngles wire layout mismatch");
+static_assert(sizeof(MsgBaseCal) == 48, "MsgBaseCal wire layout mismatch");
+
 static const size_t MAX_PAYLOAD = 256;
 enum PState { WAIT0, WAIT1, GTYPE, GLEN0, GLEN1, GPAY, GCRC };
 static PState pst = WAIT0;
@@ -97,6 +107,7 @@ static MsgAngles g_angles; static volatile uint32_t g_anglesSeq = 0; static uint
 static volatile uint32_t g_sampleSeq = 0, g_statusSeq = 0;
 static const int CAL_SLOTS = 4;                            // latest calibration per base serial
 static MsgBaseCal g_cal[CAL_SLOTS]; static volatile uint32_t g_calSeq[CAL_SLOTS] = { 0 };
+static volatile uint32_t g_calLastMs[CAL_SLOTS] = { 0 };
 static IPAddress g_pcIP; static bool g_havePC = false;   // captured from the survey sender
 
 // Last survey relayed to the STM32 (written + read in loop context only).
@@ -195,6 +206,7 @@ static bool readPose(JsonVariantConst o, float q[4], float t[3]) {
 
 // Consume one survey datagram (if any) and relay the base poses to the STM32.
 static void pollSurvey() {
+  if (!g_udpReady) return;
   int n = g_udp.parsePacket();
   if (n <= 0) return;
   g_pcIP = g_udp.remoteIP(); g_havePC = true;   // remember the PC, to send angles back
@@ -274,7 +286,7 @@ static void wifiTick() {
   static uint32_t lastTry = 0;
   bool conn = WiFi.status() == WL_CONNECTED;
   if (conn && !netUp) {
-    g_udp.begin(SURVEY_PORT);
+    g_udpReady = g_udp.begin(SURVEY_PORT);
     g_http.begin();
     if (MDNS.begin(MDNS_HOST)) MDNS.addService("http", "tcp", 80);  // http://tracker.local/
     netUp = true;
@@ -282,8 +294,11 @@ static void wifiTick() {
     snprintf(line, sizeof(line), "[ESP] wifi connected %s -- dashboard http://%s.local/ (or http://%s/)  survey UDP :%u\n",
              WiFi.localIP().toString().c_str(), MDNS_HOST, WiFi.localIP().toString().c_str(), SURVEY_PORT);
     emit(line);
+    if (!g_udpReady) emit("[ESP] failed to bind survey UDP port 8051\n");
   } else if (!conn && netUp) {
-    g_udp.stop(); g_http.stop(); MDNS.end(); netUp = false; emit("[ESP] wifi link lost\n");
+    if (g_udpReady) g_udp.stop();
+    g_udpReady = false;
+    g_http.stop(); MDNS.end(); netUp = false; emit("[ESP] wifi link lost\n");
   }
   if (!conn && millis() - lastTry > 5000) { lastTry = millis(); WiFi.reconnect(); }
 }
@@ -310,7 +325,7 @@ static void handleFrame() {
     uint32_t sn; memcpy(&sn, fPay, sizeof(sn));
     int k = 0;                                        // same serial, else first empty, else slot 0
     for (int i = 0; i < CAL_SLOTS; i++) { if (g_cal[i].serial == sn) { k = i; break; } if (g_cal[i].serial == 0) { k = i; break; } }
-    memcpy(&g_cal[k], fPay, sizeof(MsgBaseCal)); g_calSeq[k]++;
+    memcpy(&g_cal[k], fPay, sizeof(MsgBaseCal)); g_calLastMs[k] = millis(); g_calSeq[k]++;
   } else {
     txtStr("[unhandled frame]\n");
   }
@@ -414,10 +429,12 @@ canvas{width:100%;height:auto;display:block;background:#0a0e13;border-radius:6px
   <span id="bFrame" class="badge">frame …</span>
 </div>
 <main>
-  <div class="card"><h2>Tracker pose (from STM32)</h2>
+  <div class="card"><h2>Tracker / sensor 0</h2>
     <table><tbody id="pose"></tbody></table></div>
   <div class="card"><h2>Calibration survey (to STM32)</h2>
     <table><tbody id="surv"></tbody></table></div>
+  <div class="card"><h2>OOTX base stations</h2>
+    <table><tbody id="ootx"></tbody></table></div>
   <div class="card" style="flex:0 0 auto"><h2>Testbed map (3×3 m, top view)</h2>
     <canvas id="map" width="320" height="320"></canvas></div>
   <div class="card" style="flex:0 0 auto"><h2>Diodes (tracker body)</h2>
@@ -430,6 +447,7 @@ const $=id=>document.getElementById(id);
 const TB=3.0, R2D=180/Math.PI;
 function esc(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
 function fix(v,n){return (v==null||isNaN(v))?"—":(+v).toFixed(n);}
+function popcnt(v){let n=0;for(v>>>=0;v;v>>>=1)n+=v&1;return n;}
 function row(k,v){return `<tr><td class="k">${k}</td><td class="v">${v}</td></tr>`;}
 function setBadge(el,txt,cls){el.textContent=txt;el.className="badge "+cls;}
 function quatToR(q){let[w,x,y,z]=q;const n=Math.hypot(w,x,y,z)||1;w/=n;x/=n;y/=n;z/=n;
@@ -461,20 +479,20 @@ function drawMap(d){const cv=$("map"),g=cv.getContext("2d"),W=cv.width,H=cv.heig
   }else{g.fillStyle="#56606b";g.font="12px monospace";g.fillText("no pose",W/2-26,H/2);}
 }
 
-const DI_BOTH="#3fb950",DI_A="#39d0d8",DI_B="#d29922",DI_NONE="#6e7681",DI_OFF="#30363d";
+const DI_BOTH="#3fb950",DI_A="#39d0d8",DI_B="#d29922",DI_NONE="#6e7681";
 const SENSORS=[[26,0],[0,26],[0,-26],[-26,0],[0,0]];   // body-frame mm, index = sensor
-function drawDiodes(s){const cv=$("diodes"),g=cv.getContext("2d"),W=cv.width,H=cv.height;
+function drawDiodes(a){const cv=$("diodes"),g=cv.getContext("2d"),W=cv.width,H=cv.height;
   g.clearRect(0,0,W,H);const cx=W/2,cy=H/2,sc=(Math.min(W,H)/2-24)/30;
   g.strokeStyle="#21262d";g.lineWidth=2;g.beginPath();
   g.moveTo(cx-26*sc,cy);g.lineTo(cx+26*sc,cy);g.moveTo(cx,cy-26*sc);g.lineTo(cx,cy+26*sc);g.stroke();
-  const have=s&&s.have;
-  for(let i=0;i<5;i++){const X=cx+SENSORS[i][0]*sc,Y=cy-SENSORS[i][1]*sc;let col=DI_OFF;
-    if(have){const w=(s.watch>>i)&1,a=(s.seenA>>i)&1,b=(s.seenB>>i)&1;
-      col=!w?DI_OFF:(a&&b)?DI_BOTH:a?DI_A:b?DI_B:DI_NONE;}
+  const live=a&&a.have&&a.ageMs<800;
+  for(let i=0;i<5;i++){const X=cx+SENSORS[i][0]*sc,Y=cy-SENSORS[i][1]*sc;let col=DI_NONE;
+    if(live){const seenA=(a.haveA>>i)&1,seenB=(a.haveB>>i)&1;
+      col=(seenA&&seenB)?DI_BOTH:seenA?DI_A:seenB?DI_B:DI_NONE;}
     g.fillStyle=col;g.beginPath();g.arc(X,Y,11,0,7);g.fill();
     g.fillStyle="#0d1117";g.font="bold 10px monospace";g.textAlign="center";g.textBaseline="middle";g.fillText("S"+i,X,Y);}
   g.textAlign="left";g.textBaseline="alphabetic";}
-function diodeLegend(){return [["both A+B",DI_BOTH],["base A",DI_A],["base B",DI_B],["no light",DI_NONE],["off",DI_OFF]]
+function diodeLegend(){return [["complete A+B",DI_BOTH],["complete A",DI_A],["complete B",DI_B],["no complete bearing",DI_NONE]]
   .map(([t,c])=>`<span style="color:${c}">●</span> ${t}`).join("&nbsp; ");}
 
 function render(d){
@@ -484,11 +502,11 @@ function render(d){
   if(!sv.have)setBadge($("bSurvey"),"survey: none","b-bad");
   else if(sv.ageMs<3000)setBadge($("bSurvey"),`survey: live (${sv.count})`,"b-ok");
   else setBadge($("bSurvey"),`survey: stale ${(sv.ageMs/1000|0)}s`,"b-warn");
-  const s=d.sample;
-  if(!s.have)setBadge($("bTrack"),"track: no data","b-bad");
-  else{const q=["LOST","WEAK","TRACK","BAD"][s.qual],cls=["b-bad","b-warn","b-ok","b-bad"][s.qual];
-    const stale=s.ageMs>=800;setBadge($("bTrack"),"track: "+(stale?"stale":q),stale?"b-warn":cls);}
-  setBadge($("bFrame"),"frame: "+((s.have&&s.world)?"WORLD":"base-A"),(s.have&&s.world)?"b-info":"b-warn");
+  const s=d.sample,a=d.angles;
+  if(!a.have)setBadge($("bTrack"),"angles: no data","b-bad");
+  else if(a.ageMs>=800)setBadge($("bTrack"),"angles: stale","b-warn");
+  else setBadge($("bTrack"),`angles: live · ${popcnt(a.haveA&a.haveB)} both`,"b-ok");
+  setBadge($("bFrame"),"STM32: "+(d.status.have?"connected":"no status"),d.status.have?"b-info":"b-bad");
   // pose table
   let p="";
   if(s.have){
@@ -501,7 +519,15 @@ function render(d){
     p+= s.single ? row("ray gap",`${s.rms} mm`) : row("residual RMS",`${fix(s.rms/1000,2)} °`);
     p+=row("flags",`0x${(s.flags>>>0).toString(16)}`);
     p+=row("sample age",`${s.ageMs} ms`);
-  }else p+=row("status","waiting for STM32 …");
+  }else p+=row("pose","calculated on PC");
+  if(a.have){
+    const deg=v=>fix(v*R2D,3)+"°";
+    p+=row("base A / B serial",`${a.serialA} / ${a.serialB}`);
+    p+=row("complete sensors A / B",`${popcnt(a.haveA)} / ${popcnt(a.haveB)}`);
+    p+=row("S0 base A ax0 / ax1",a.validA?`${deg(a.A[0])} / ${deg(a.A[1])}`:"incomplete");
+    p+=row("S0 base B ax0 / ax1",a.validB?`${deg(a.B[0])} / ${deg(a.B[1])}`:"incomplete");
+    p+=row("angle age",`${a.ageMs} ms`);
+  }else p+=row("S0 angles","waiting for bearings …");
   if(d.status.have){const st=d.status;
     p+=row("base A / B id",`${st.baseA} / ${st.baseB}`);
     p+=row("convention",st.conv);
@@ -517,8 +543,19 @@ function render(d){
   if(sv.have&&sv.B){u+=row("B pos (in A)",sv.B.t.map(v=>fix(v,3)).join(" "));
     u+=row("B quat",sv.B.q.map(v=>fix(v,3)).join(" "));}
   $("surv").innerHTML=u;
+  // OOTX factory calibration received optically by the STM32.
+  let o="";
+  for(const role of ["A","B"]){const b=d.ootx[role];
+    if(!b){o+=row(`base ${role}`,"waiting for OOTX frame …");continue;}
+    o+=row(`base ${role} serial`,b.serial);
+    o+=row(`base ${role} firmware / mode`,`${b.fw} / ${b.mode}`);
+    o+=row(`base ${role} frame age`,`${b.ageMs} ms`);
+    for(const k of ["phase","tilt","curve","gibphase","gibmag"])
+      o+=row(`${role} ${k} r0 / r1`,`${fix(b[k][0],6)} / ${fix(b[k][1],6)}`);
+  }
+  $("ootx").innerHTML=o;
   drawMap(d);
-  drawDiodes(s);
+  drawDiodes(a);
 }
 $("diodeLegend").innerHTML=diodeLegend();
 
@@ -577,6 +614,39 @@ static void handleData() {
     sm["nA"] = s.nA; sm["nB"] = s.nB; sm["rms"] = s.rms_mdeg; sm["flags"] = s.flags;
     sm["single"] = (s.flags & (1u << 8)) != 0;   // FLAG_SINGLE_DIODE: position-only
     sm["watch"] = s.watch; sm["seenA"] = s.seenA; sm["seenB"] = s.seenB;
+  }
+
+  MsgAngles angles = g_angles; // snapshot (avoid tearing vs. the UART event task)
+  JsonObject aj = d["angles"].to<JsonObject>();
+  aj["have"] = g_anglesSeq != 0;
+  if (g_anglesSeq != 0) {
+    aj["ageMs"] = (long)(now >= g_lastAnglesMs ? now - g_lastAnglesMs : 0);
+    char serial[9];
+    snprintf(serial, sizeof(serial), "%08lX", (unsigned long)angles.serialA); aj["serialA"] = serial;
+    snprintf(serial, sizeof(serial), "%08lX", (unsigned long)angles.serialB); aj["serialB"] = serial;
+    aj["haveA"] = angles.haveA;
+    aj["haveB"] = angles.haveB;
+    aj["validA"] = (angles.haveA & 1u) != 0;
+    aj["validB"] = (angles.haveB & 1u) != 0;
+    JsonArray aa = aj["A"].to<JsonArray>(); aa.add(angles.aA0[0]); aa.add(angles.aA1[0]);
+    JsonArray ab = aj["B"].to<JsonArray>(); ab.add(angles.aB0[0]); ab.add(angles.aB1[0]);
+  }
+
+  JsonObject ootx = d["ootx"].to<JsonObject>();
+  for (int k = 0; k < CAL_SLOTS; k++) {
+    uint32_t seq = g_calSeq[k];
+    if (seq == 0) continue;
+    MsgBaseCal c = g_cal[k];
+    if (seq != g_calSeq[k] || c.role > 1) continue; // skip a concurrent update or unknown role
+    JsonObject b = ootx[c.role == 0 ? "A" : "B"].to<JsonObject>();
+    char serial[9]; snprintf(serial, sizeof(serial), "%08lX", (unsigned long)c.serial); b["serial"] = serial;
+    char fw[7]; snprintf(fw, sizeof(fw), "0x%04X", c.fw_version); b["fw"] = fw;
+    b["mode"] = c.mode;
+    b["ageMs"] = (long)(now >= g_calLastMs[k] ? now - g_calLastMs[k] : 0);
+    JsonArray ph = b["phase"].to<JsonArray>(), ti = b["tilt"].to<JsonArray>();
+    JsonArray cu = b["curve"].to<JsonArray>(), gp = b["gibphase"].to<JsonArray>();
+    JsonArray gm = b["gibmag"].to<JsonArray>();
+    for (int r = 0; r < 2; r++) { ph.add(c.phase[r]); ti.add(c.tilt[r]); cu.add(c.curve[r]); gp.add(c.gibphase[r]); gm.add(c.gibmag[r]); }
   }
 
   JsonObject stj = d["status"].to<JsonObject>();
