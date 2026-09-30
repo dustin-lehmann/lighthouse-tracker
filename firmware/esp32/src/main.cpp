@@ -409,6 +409,7 @@ header h1{font-size:14px;margin:0;letter-spacing:.5px}
 main{display:flex;gap:14px;padding:0 16px;flex-wrap:wrap}
 .card{background:#0f141a;border:1px solid #30363d;border-radius:8px;padding:12px;flex:1;min-width:280px}
 .card h2{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:#7d8794;margin:0 0 8px;border-bottom:1px solid #21262d;padding-bottom:5px}
+.card h2 button{float:right;background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:4px;padding:2px 7px;font:inherit;font-size:10px;cursor:pointer}
 table{border-collapse:collapse;width:100%;font-size:12px}
 td{padding:2px 4px}td.k{color:#8b949e;white-space:nowrap}td.v{text-align:right;color:#e6edf3;font-weight:600}
 canvas{width:100%;height:auto;display:block;background:#0a0e13;border-radius:6px}
@@ -424,27 +425,28 @@ canvas{width:100%;height:auto;display:block;background:#0a0e13;border-radius:6px
   <span class="meta" id="meta">ip … · rssi … · up …</span>
 </header>
 <div class="badges">
-  <span id="bSurvey" class="badge">survey …</span>
+  <span id="bBases" class="badge">bases …</span>
   <span id="bTrack" class="badge">track …</span>
   <span id="bFrame" class="badge">frame …</span>
 </div>
 <main>
-  <div class="card"><h2>Tracker / sensor 0</h2>
+  <div class="card"><h2>Tracker overview</h2>
     <table><tbody id="pose"></tbody></table></div>
-  <div class="card"><h2>Calibration survey (to STM32)</h2>
-    <table><tbody id="surv"></tbody></table></div>
   <div class="card"><h2>OOTX base stations</h2>
     <table><tbody id="ootx"></tbody></table></div>
-  <div class="card" style="flex:0 0 auto"><h2>Testbed map (3×3 m, top view)</h2>
-    <canvas id="map" width="320" height="320"></canvas></div>
   <div class="card" style="flex:0 0 auto"><h2>Diodes (tracker body)</h2>
     <canvas id="diodes" width="200" height="200"></canvas>
     <div class="meta" id="diodeLegend" style="margin-top:6px"></div></div>
+  <div class="card" style="flex:0 0 auto"><h2>Base A angle view <button onclick="zeroAngles()">Zero here</button></h2>
+    <canvas id="baseA" width="320" height="320"></canvas></div>
+  <div class="card" style="flex:0 0 auto"><h2>Base B angle view <button onclick="zeroAngles()">Zero here</button></h2>
+    <canvas id="baseB" width="320" height="320"></canvas></div>
 </main>
 <div class="logwrap"><h2>Log (STM32 + ESP)</h2><div id="log"></div></div>
 <script>
 const $=id=>document.getElementById(id);
-const TB=3.0, R2D=180/Math.PI;
+const R2D=180/Math.PI;
+let angleZero=null;
 function esc(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
 function fix(v,n){return (v==null||isNaN(v))?"—":(+v).toFixed(n);}
 function popcnt(v){let n=0;for(v>>>=0;v;v>>>=1)n+=v&1;return n;}
@@ -457,26 +459,28 @@ function euler(q){const R=quatToR(q);
   const yaw=Math.atan2(R[1][0],R[0][0]),pitch=Math.asin(-Math.max(-1,Math.min(1,R[2][0]))),roll=Math.atan2(R[2][1],R[2][2]);
   return [yaw*R2D,pitch*R2D,roll*R2D];}
 
-function drawMap(d){const cv=$("map"),g=cv.getContext("2d"),W=cv.width,H=cv.height,P=24,S=Math.min(W,H)-2*P;
-  g.clearRect(0,0,W,H);
-  const X=x=>P+x/TB*S, Y=y=>H-P-y/TB*S;        // world (0..3,0..3) -> screen, y up
-  g.strokeStyle="#161d26";g.lineWidth=1;
-  for(let m=0;m<=TB+1e-6;m+=0.5){g.beginPath();g.moveTo(X(m),Y(0));g.lineTo(X(m),Y(TB));g.stroke();
-    g.beginPath();g.moveTo(X(0),Y(m));g.lineTo(X(TB),Y(m));g.stroke();}
-  g.strokeStyle="#2f81f7";g.lineWidth=2;g.strokeRect(X(0),Y(TB),S,S);
-  g.fillStyle="#566";g.font="10px monospace";g.fillText("x→",X(TB)-18,Y(0)+14);g.fillText("y↑",X(0)-2,Y(TB)+10);
-  const s=d.sample;
-  if(s&&s.have&&s.pos){const px=s.pos[0],py=s.pos[1],L=0.5;
-    if(!s.single){                                          // body axes only when orientation is known
-      const R=quatToR(s.quat);
-      const axes=[[R[0][0],R[1][0],"#ff6b6b"],[R[0][1],R[1][1],"#69db7c"]]; // body X (red), Y (green)
-      for(const[ax,ay,col]of axes){g.strokeStyle=col;g.lineWidth=2.5;g.beginPath();
-        g.moveTo(X(px),Y(py));g.lineTo(X(px+L*ax),Y(py+L*ay));g.stroke();}
-    }
-    g.fillStyle=["#f85149","#d29922","#3fb950","#a371f7"][s.qual||0];
-    g.beginPath();g.arc(X(px),Y(py),s.single?7:6,0,7);g.fill();
-    g.fillStyle="#e6edf3";g.font="11px monospace";g.fillText(`(${fix(px,2)}, ${fix(py,2)})`,X(px)+9,Y(py)-7);
-  }else{g.fillStyle="#56606b";g.font="12px monospace";g.fillText("no pose",W/2-26,H/2);}
+function zeroAngles(){if(!window.latestAngles||!window.latestAngles.have)return;const a=window.latestAngles;
+  angleZero={A0:a.A0.slice(),A1:a.A1.slice(),B0:a.B0.slice(),B1:a.B1.slice()};}
+function drawBaseView(id,a,base){const cv=$(id),g=cv.getContext("2d"),W=cv.width,H=cv.height,P=30;
+  const rawX=a.have?a[base+"0"]:[],rawY=a.have?a[base+"1"]:[];
+  const vals=rawX.map((v,i)=>[(v-(angleZero?angleZero[base+"0"][i]:0))*R2D,
+                              (rawY[i]-(angleZero?angleZero[base+"1"][i]:0))*R2D]);
+  const peak=vals.length?Math.max(...vals.flatMap(v=>v.map(Math.abs))):0;
+  const range=angleZero?Math.max(1,Math.min(60,Math.ceil(peak/2)*2)):60;
+  g.clearRect(0,0,W,H);const X=v=>P+(v+range)/(2*range)*(W-2*P),Y=v=>H-P-(v+range)/(2*range)*(H-2*P);
+  g.strokeStyle="#1c2530";g.lineWidth=1;
+  for(let n=-2;n<=2;n++){const d=n*range/2;g.beginPath();g.moveTo(X(d),Y(-range));g.lineTo(X(d),Y(range));g.stroke();
+    g.beginPath();g.moveTo(X(-range),Y(d));g.lineTo(X(range),Y(d));g.stroke();}
+  g.strokeStyle="#56606b";g.beginPath();g.moveTo(X(-range),Y(0));g.lineTo(X(range),Y(0));
+  g.moveTo(X(0),Y(-range));g.lineTo(X(0),Y(range));g.stroke();
+  g.fillStyle="#8b949e";g.font="10px monospace";g.fillText((angleZero?"Δ":"")+"axis 0 →",W-82,Y(0)-5);g.fillText((angleZero?"Δ":"")+"axis 1 ↑",X(0)+5,13);
+  g.fillText(`±${range.toFixed(range<10?1:0)}°`,6,H-8);
+  if(!a.have){g.fillText("waiting for bearings",W/2-58,H/2);return;}
+  const mask=base==="A"?a.haveA:a.haveB;
+  for(let i=0;i<5;i++){const valid=(mask>>i)&1,px=X(vals[i][0]),py=Y(vals[i][1]);
+    g.fillStyle=valid?"#3fb950":"#6e7681";g.beginPath();g.arc(px,py,8,0,7);g.fill();
+    g.fillStyle="#0d1117";g.font="bold 9px monospace";g.textAlign="center";g.textBaseline="middle";g.fillText("S"+i,px,py);}
+  g.textAlign="left";g.textBaseline="alphabetic";
 }
 
 const DI_BOTH="#3fb950",DI_A="#39d0d8",DI_B="#d29922",DI_NONE="#6e7681";
@@ -498,11 +502,10 @@ function diodeLegend(){return [["complete A+B",DI_BOTH],["complete A",DI_A],["co
 function render(d){
   $("meta").textContent=`ip ${d.esp.ip} · rssi ${d.esp.rssi} dBm · up ${d.esp.uptime}s`;
   // badges
-  const sv=d.survey;
-  if(!sv.have)setBadge($("bSurvey"),"survey: none","b-bad");
-  else if(sv.ageMs<3000)setBadge($("bSurvey"),`survey: live (${sv.count})`,"b-ok");
-  else setBadge($("bSurvey"),`survey: stale ${(sv.ageMs/1000|0)}s`,"b-warn");
+  const nBases=(d.ootx.A?1:0)+(d.ootx.B?1:0);
+  setBadge($("bBases"),`OOTX bases: ${nBases}/2`,nBases===2?"b-ok":nBases?"b-warn":"b-bad");
   const s=d.sample,a=d.angles;
+  window.latestAngles=a;
   if(!a.have)setBadge($("bTrack"),"angles: no data","b-bad");
   else if(a.ageMs>=800)setBadge($("bTrack"),"angles: stale","b-warn");
   else setBadge($("bTrack"),`angles: live · ${popcnt(a.haveA&a.haveB)} both`,"b-ok");
@@ -524,8 +527,11 @@ function render(d){
     const deg=v=>fix(v*R2D,3)+"°";
     p+=row("base A / B serial",`${a.serialA} / ${a.serialB}`);
     p+=row("complete sensors A / B",`${popcnt(a.haveA)} / ${popcnt(a.haveB)}`);
-    p+=row("S0 base A ax0 / ax1",a.validA?`${deg(a.A[0])} / ${deg(a.A[1])}`:"incomplete");
-    p+=row("S0 base B ax0 / ax1",a.validB?`${deg(a.B[0])} / ${deg(a.B[1])}`:"incomplete");
+    for(let i=0;i<5;i++){
+      const va=(a.haveA>>i)&1,vb=(a.haveB>>i)&1;
+      p+=row(`S${i} base A ax0 / ax1`,va?`${deg(a.A0[i])} / ${deg(a.A1[i])}`:"incomplete");
+      p+=row(`S${i} base B ax0 / ax1`,vb?`${deg(a.B0[i])} / ${deg(a.B1[i])}`:"incomplete");
+    }
     p+=row("angle age",`${a.ageMs} ms`);
   }else p+=row("S0 angles","waiting for bearings …");
   if(d.status.have){const st=d.status;
@@ -534,15 +540,6 @@ function render(d){
     p+=row("edge / tx drops",`${st.edrops} / ${st.txdrops}`);
     p+=row("STM32 uptime",`${st.uptime}s`);}
   $("pose").innerHTML=p;
-  // survey table
-  let u="";
-  u+=row("datagrams",sv.count);
-  u+=row("last",sv.have?`${(sv.ageMs/1000).toFixed(1)}s ago`:"—");
-  if(sv.have&&sv.A){u+=row("A pos (world)",sv.A.t.map(v=>fix(v,3)).join(" "));
-    u+=row("A quat",sv.A.q.map(v=>fix(v,3)).join(" "));}
-  if(sv.have&&sv.B){u+=row("B pos (in A)",sv.B.t.map(v=>fix(v,3)).join(" "));
-    u+=row("B quat",sv.B.q.map(v=>fix(v,3)).join(" "));}
-  $("surv").innerHTML=u;
   // OOTX factory calibration received optically by the STM32.
   let o="";
   for(const role of ["A","B"]){const b=d.ootx[role];
@@ -554,7 +551,8 @@ function render(d){
       o+=row(`${role} ${k} r0 / r1`,`${fix(b[k][0],6)} / ${fix(b[k][1],6)}`);
   }
   $("ootx").innerHTML=o;
-  drawMap(d);
+  drawBaseView("baseA",a,"A");
+  drawBaseView("baseB",a,"B");
   drawDiodes(a);
 }
 $("diodeLegend").innerHTML=diodeLegend();
@@ -630,6 +628,12 @@ static void handleData() {
     aj["validB"] = (angles.haveB & 1u) != 0;
     JsonArray aa = aj["A"].to<JsonArray>(); aa.add(angles.aA0[0]); aa.add(angles.aA1[0]);
     JsonArray ab = aj["B"].to<JsonArray>(); ab.add(angles.aB0[0]); ab.add(angles.aB1[0]);
+    JsonArray a0 = aj["A0"].to<JsonArray>(), a1 = aj["A1"].to<JsonArray>();
+    JsonArray b0 = aj["B0"].to<JsonArray>(), b1 = aj["B1"].to<JsonArray>();
+    for (int i = 0; i < 5; i++) {
+      a0.add(angles.aA0[i]); a1.add(angles.aA1[i]);
+      b0.add(angles.aB0[i]); b1.add(angles.aB1[i]);
+    }
   }
 
   JsonObject ootx = d["ootx"].to<JsonObject>();
