@@ -32,8 +32,8 @@
 #include <ArduinoJson.h>
 
 // ---- WiFi / survey reception ----------------------------------------------
-static const char *WIFI_SSID = "bilbolab";
-static const char *WIFI_PASS = "bilbobeutlin";
+static const char *WIFI_SSID = "YOUR_WIFI_SSID";      // set before flashing
+static const char *WIFI_PASS = "YOUR_WIFI_PASSWORD";  // set before flashing; do not commit real credentials
 static const char *MDNS_HOST = "tracker";         // dashboard at http://tracker.local/
 static const uint16_t SURVEY_PORT = 8051;         // must match viz_config.yaml network.port
 static const uint16_t ANGLES_PORT = 8052;         // raw bearings forwarded here (PC solver listens)

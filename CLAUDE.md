@@ -18,12 +18,13 @@ electronics/  4 KiCad 10 projects; bilbo_lighthouse_tracker_v1 is the firmware t
 firmware/tracker_stm32/       STM32CubeIDE project — the tracker
 firmware/esp32/tracker_esp32/ Arduino sketch — UART bridge, WiFi, dashboard
 software/                     PC survey + calibration + solver (Python)
-material/datasheets/          TS4231 and Vive datasheets
+material/datasheets/          local only (gitignored): TS4231 and Vive datasheets
 ```
 
 ## Current state
 
-The decode chain works and is CRC-verified; **the pose estimation does not**.
+The decode chain works and is CRC-verified; **the checked-in pose estimation does not**
+(a working solver from a student project is to be integrated and is not in the repo yet).
 `software/tracker_solver.py` runs and emits a pose, but it is not correct or stable. Treat
 any pose number from this system as untrustworthy until that is fixed. The suspects (angle
 convention lock, stale survey, base axis convention, A/B correspondence, 90° body-frame
@@ -72,8 +73,6 @@ the dead path should be removed or revived.
 
 ## Workspace conventions
 
-- Part of a Seafile-synced workspace (`/Users/lehmann/work` → `/Users/lehmann/Seafile/work`).
-  Always use absolute paths.
 - KiCad writes `.history/` snapshots and `*-backups/` archives that grow to hundreds of
   megabytes. Both are gitignored; do not commit them.
 - `software/config.json` holds the measured room calibration and **is** tracked;

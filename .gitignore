@@ -47,3 +47,7 @@ survey_result.json
 .vscode/
 .DS_Store
 Thumbs.db
+
+# -------------------------------------------- Third-party documents ------
+# Datasheets and vendor guides are kept locally but not redistributed.
+material/

@@ -1,5 +1,19 @@
 # Lighthouse Tracker
 
+<p align="center">
+  <img src="documentation/images/tracker_v1_hero.png" alt="Render of the Lighthouse tracker reference board with five photodiodes" width="720">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/status-work%20in%20progress-orange" alt="Status: work in progress">
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT">
+  <img src="https://img.shields.io/badge/KiCad-10-green" alt="KiCad 10">
+</p>
+
+> **Work in progress.** This repository is under active development. Boards, firmware,
+> protocol and tools can change without notice, and not every part is finished: see the
+> status below and [Known gaps](#known-gaps).
+
 A from-scratch **SteamVR / HTC Vive Lighthouse V1** positional tracker: custom PCBs
 carrying **TS4231** optical receivers, STM32 firmware that decodes the base stations'
 sweep timing into calibrated bearings, an ESP32 that bridges them onto WiFi, and PC
@@ -15,19 +29,20 @@ distributed to the fleet is where the base stations are. Adding the fiftieth rob
 more tracker board and nothing else. See
 [Why this is a good fit for a multi-agent testbed](#why-this-is-a-good-fit-for-a-multi-agent-testbed).
 
-> ### Status: the front end works, **the pose estimation does not yet**
+> ### Status: the front end works, the pose solver is being integrated
 >
 > **Working.** All five TS4231 sensors configure and capture. The Lighthouse V1
 > sync/sweep protocol decodes. Both base stations are identified by their OOTX serial
-> and their factory calibration is parsed — and those OOTX frames pass CRC32, which is
+> and their factory calibration is parsed, and those OOTX frames pass CRC32, which is
 > strong evidence that the pulse decoding and the axis/data/skip bit assignment are
 > right. Calibrated per-diode bearings stream to the PC at ~20 Hz.
 >
-> **Not working.** `software/tracker_solver.py` produces a pose, but it is **not correct
-> or stable enough to use**. Because the decode layer is CRC-verified, the fault is
-> almost certainly downstream of it — in the angle→ray convention, the base-station
-> survey, or the body-frame definition. The concrete suspects are listed under
-> [Known gaps](#known-gaps); that is the place to start work.
+> **In progress.** A pose solver that works on these bearings exists, developed in a
+> student project, but it is **not merged into this repository yet**. The solver that is
+> currently checked in, `software/tracker_solver.py`, is an earlier attempt: it produces a
+> pose, but one that is not correct or stable enough to use. Until the working solver is
+> integrated, the notes under [Known gaps](#known-gaps) describe the state of the
+> checked-in one.
 >
 > The `bilbo_lighthouse_tracker_v1` board is the reference target for the firmware; the
 > larger `_top` board is laid out but has no firmware yet.
@@ -201,7 +216,7 @@ Do not mix V1 and V2 base stations.
 | [cnlohr/esptracker](https://github.com/cnlohr/esptracker) | ESP-based tracker using the same TS4231 front end. |
 | [guruthree/lighthouse1](https://github.com/guruthree/lighthouse1) | Focused specifically on V1 base station decoding. |
 | [TheEpicDolphin/stm32-vive-position-sensor](https://github.com/TheEpicDolphin/stm32-vive-position-sensor) | Another STM32 take on the same problem. |
-| [Triad Semiconductor TS4231](https://www.triadsemi.com/product/ts4231/) ([Arduino library](https://github.com/TriadSemi/TS4231)) | The receiver chip itself. Our bring-up handshake is a port of their reference library; the datasheet is in `material/datasheets/`. |
+| [Triad Semiconductor TS4231](https://www.triadsemi.com/product/ts4231/) ([Arduino library](https://github.com/TriadSemi/TS4231)) | The receiver chip itself. Our bring-up handshake is a port of their reference library; the datasheet is linked from the product page. |
 
 ### The three things that will cost you a day each
 
@@ -270,12 +285,11 @@ firmware/
   tracker_stm32/                      STM32CubeIDE project (the tracker itself)
   esp32/tracker_esp32/                Arduino sketch (UART bridge, WiFi, dashboard)
 software/                             PC-side survey, calibration and solver tools
-material/datasheets/                  TS4231 + Vive datasheets and guidelines
+documentation/images/                 renders and figures used in this README
 ```
 
 Folder names follow the same convention as `projects/bilbolab`: `electronics/` is PCB
-work, `firmware/` is embedded code, `software/` is host code, `material/` is downloaded
-reference material. There is no `hardware/` folder because there is no mechanical CAD
+work, `firmware/` is embedded code, `software/` is host code. There is no `hardware/` folder because there is no mechanical CAD
 yet — that is the slot it would go in (mounts, enclosures), matching
 `bilbolab/robots/*/hardware/`.
 
@@ -298,6 +312,14 @@ TS4231 footprint and symbol are vendored in
 | `vive_tracker_coordinate_system` | — | 4 | 5 | STM32F411CEU6 + ESP32-S3 | schematic only |
 
 ### `bilbo_lighthouse_tracker_v1` — the reference board
+
+| Sensor side | Component side |
+|---|---|
+| <img src="documentation/images/tracker_v1_top.png" alt="Reference board, sensor side: five photodiodes and the body-frame axes" width="380"> | <img src="documentation/images/tracker_v1_bottom.png" alt="Reference board, component side: STM32, ESP32-S3, connectors and battery circuit" width="380"> |
+
+<p align="center">
+  <img src="documentation/images/tracker_v1_bottom_iso.png" alt="Reference board, component side, perspective view" width="560">
+</p>
 
 A self-contained, battery-powered tracker. **This is what the firmware in
 `firmware/` is written for**; the pin maps below were read back out of the schematic
@@ -344,6 +366,10 @@ per-board data (unused by the current firmware).
 
 ### `bilbo_lighthouse_tracker_top` — robot top plate
 
+| 108 mm revision | 100 mm revision |
+|---|---|
+| <img src="documentation/images/tracker_top_iso.png" alt="Robot top plate board, perspective view" width="400"> | <img src="documentation/images/tracker_top_100_top.png" alt="Robot top plate board, 100 mm revision, top view" width="360"> |
+
 A larger plate meant to bolt onto the robot, with a 45 × 40 mm cutout. STM32 only — it
 expects an ESP32 or Pi over the UART connector. Four on-board sensors at **±46 mm in x,
 ±31 mm in y** (100 mm revision; ±50 × ±31 on the 108 mm revision), a wider baseline than
@@ -374,6 +400,8 @@ boards. The **100 mm revision** drops those connectors, but the eight external-s
 are still assigned to MCU pins in its schematic.
 
 ### `external_vive_tracker` — satellite sensor
+
+<img src="documentation/images/external_sensor_iso.png" alt="Satellite sensor board with one photodiode" width="300">
 
 A 22 × 9 mm, 2-layer stub: one TS4231 + BPW34S and a JST-GH 1×4 (3V3, GND, E, D) that
 plugs into an `EXT_TRACKER` connector on the top board. Two M2.5 holes. This is how you
@@ -567,7 +595,7 @@ pip install pysurvive                      # the recommended backend
 | File | What it is |
 |---|---|
 | `calibration_app.py` | **Main tool.** Browser app (stdlib `http.server` + SSE, no npm) on :8555 — live 3D + plane views of every device, interactive testbed calibration, *Save to config*, and **Publish** to broadcast the survey. |
-| `tracker_solver.py` | **The solver — currently the broken link.** Hears the survey (:8051) and the bearings (:8052), triangulates each diode from the two bases, Kabsch-fits the known sensor cross → full pose, serves a live 3D view on :8556, optionally broadcasts `vive-tracker-pose/1`. Runs, but the pose is not yet trustworthy — see [Known gaps](#known-gaps). |
+| `tracker_solver.py` | **The solver — an earlier attempt that does not work yet (a working one is being integrated).** Hears the survey (:8051) and the bearings (:8052), triangulates each diode from the two bases, Kabsch-fits the known sensor cross → full pose, serves a live 3D view on :8556, optionally broadcasts `vive-tracker-pose/1`. Runs, but the pose is not yet trustworthy — see [Known gaps](#known-gaps). |
 | `core.py` | Shared geometry, config loading, network payload format (pure numpy). |
 | `sources.py` | The two backends behind one interface (`OpenVRSource` / `LibsurviveSource`). |
 | `discover.py` | List devices and ids. **Run this first.** |
@@ -630,10 +658,12 @@ Steps 1–4 are also the right diagnostic ladder: each one has an unambiguous pa
 
 ## Known gaps
 
-### The open problem: pose estimation is wrong
+### The checked-in solver: pose estimation is wrong
 
-Bearings arrive and the solver runs, but the pose it produces is not correct or stable
-enough to use. **This is the thing to work on.** Everything upstream of it is verified —
+This section describes `software/tracker_solver.py` as it is in this repository. A working
+solver from a student project is being integrated and will replace it; until then:
+bearings arrive and the checked-in solver runs, but the pose it produces is not correct or
+stable enough to use. Everything upstream of it is verified —
 OOTX frames pass CRC32, so the pulse decode and the axis/data/skip bit assignment are
 sound — which puts the fault in one of the convention or survey stages below. They are
 listed roughly in the order worth checking, and they are not mutually exclusive.
@@ -702,15 +732,32 @@ wrong rather than only that the final pose is bad.
 
 ## References
 
-`material/datasheets/` holds the local copies:
+Datasheets and vendor guides are not redistributed in this repository. The ones used:
 
-- `TS4231.pdf` — Triad Semiconductor TS4231 datasheet (the bring-up handshake and bus states
-  are §7).
-- `ts4231_design_guidelines.pdf` — photodiode front-end layout guidance.
-- `HTC_Vive_Tracker(2018)_Developer+Guidelines_v1.0.pdf`, `Vive_User_Guide.pdf` — reference
-  tracker and base station documentation.
+- Triad Semiconductor TS4231 datasheet and design guidelines (the bring-up handshake and
+  bus states are in §7 of the datasheet; the design guidelines cover the photodiode
+  front-end layout), from the [TS4231 product page](https://www.triadsemi.com/product/ts4231/).
+- HTC Vive Tracker (2018) Developer Guidelines and the Vive user guide, for the reference
+  tracker and the base stations, from HTC's developer and support pages.
 
 The TS4231 bring-up sequence is a port of Triad Semiconductor's reference library
 (© 2017 Triad Semiconductor, author John Seibel). The decode and solve approach follows
 [libsurvive](https://github.com/cntools/libsurvive) and
 [HiveTracker](https://github.com/HiveTracker/HiveTracker).
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE), covering the board designs, the firmware and the
+PC software written for this project.
+
+Not covered by it: `software/triad_openvr.py` is vendored from
+[TriadSemi/triad_openvr](https://github.com/TriadSemi/triad_openvr) and remains under its
+upstream terms, and the STM32 HAL/CMSIS code under `firmware/tracker_stm32/Drivers/` is
+licensed by STMicroelectronics and Arm (see the license files in that folder).
+
+## Author
+
+Dustin Lehmann, Institute of Mechatronic Systems (IMES), Leibniz Universität Hannover.
+Part of the [BilboLab](https://github.com/dustin-lehmann/bilbolab) testbed.
