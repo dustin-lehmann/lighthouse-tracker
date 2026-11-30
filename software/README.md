@@ -90,7 +90,7 @@ poses; it caches them in `~/.config/libsurvive/` for next time.
 | `visualize.py` | Live top-down x/z matplotlib plot of bases + tracker (lightweight sanity check). |
 | `core.py` | Shared geometry + config + network payload (pure numpy). |
 | `sources.py` | The two backends behind one interface (`OpenVRSource` / `LibsurviveSource`). |
-| `triad_openvr.py` | Vendored [triad_openvr](https://github.com/TriadSemi/triad_openvr) wrapper (openvr only). |
+| `triad_openvr.py` | **Not included.** The [triad_openvr](https://github.com/TriadSemi/triad_openvr) wrapper by Triad Semiconductor (openvr only): download it from their repository and place it in this folder. |
 | `pysurvive_smoketest.py` | Confirm the pysurvive bindings receive live pose data. |
 | `config.example.json` | Copy to `config.json` and fill in. |
 | `viz_config.yaml` | Testbed size/grid/network for `calibration_app.py`. |
@@ -119,6 +119,8 @@ pip install pysurvive
 **openvr (SteamVR):**
 ```bash
 pip install openvr
+# triad_openvr.py is not shipped here: get it from Triad Semiconductor's repository
+curl -O https://raw.githubusercontent.com/TriadSemi/triad_openvr/master/triad_openvr.py
 ```
 Then install SteamVR, and — with **no headset** — enable the *null HMD* driver:
 merge the `steamvr` block of `example_default.vrsettings` into

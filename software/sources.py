@@ -69,7 +69,14 @@ class _BaseSource:
 # --------------------------------------------------------------------------- #
 class OpenVRSource(_BaseSource):
     def __init__(self, cfg):
-        import triad_openvr
+        try:
+            import triad_openvr
+        except ImportError as exc:
+            raise ImportError(
+                "The openvr backend needs triad_openvr.py, which is not shipped with this "
+                "repository. Download it from https://github.com/TriadSemi/triad_openvr "
+                "and place it next to sources.py."
+            ) from exc
         self.v = triad_openvr.triad_openvr()
         self.dev = sl.Devices(self.v, cfg)   # reuse the resolver in core
         self._map = {"A": self.dev.A, "B": self.dev.B, "tracker": self.dev.T}

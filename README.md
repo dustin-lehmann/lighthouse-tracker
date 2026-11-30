@@ -37,8 +37,8 @@ more tracker board and nothing else. See
 > strong evidence that the pulse decoding and the axis/data/skip bit assignment are
 > right. Calibrated per-diode bearings stream to the PC at ~20 Hz.
 >
-> **In progress.** A pose solver that works on these bearings exists, developed in a
-> student project, but it is **not merged into this repository yet**. The solver that is
+> **In progress.** A pose solver that works on these bearings exists, developed by
+> Moritz Ruffer in his Bachelor's thesis, but it is **not merged into this repository yet**. The solver that is
 > currently checked in, `software/tracker_solver.py`, is an earlier attempt: it produces a
 > pose, but one that is not correct or stable enough to use. Until the working solver is
 > integrated, the notes under [Known gaps](#known-gaps) describe the state of the
@@ -604,7 +604,7 @@ pip install pysurvive                      # the recommended backend
 | `solve_from_angles.py` | Debug: triangulate from streamed angles, search the angle convention, print positions. |
 | `pysurvive_smoketest.py` | Confirm the pysurvive bindings receive live pose data. |
 | `pi_receiver_example.py` | Reference only — how a Raspberry Pi would consume the survey. |
-| `triad_openvr.py` | Vendored [triad_openvr](https://github.com/TriadSemi/triad_openvr) wrapper (openvr backend only). |
+| `triad_openvr.py` | **Not included.** The [triad_openvr](https://github.com/TriadSemi/triad_openvr) wrapper by Triad Semiconductor (openvr backend only): download it from their repository and place it in `software/`. |
 | `config.json` / `config.example.json` | Device ids, reference-tracker mount pose, network settings. |
 | `viz_config.yaml` | Testbed size, grid, and network block for `calibration_app.py`. |
 
@@ -661,7 +661,7 @@ Steps 1–4 are also the right diagnostic ladder: each one has an unambiguous pa
 ### The checked-in solver: pose estimation is wrong
 
 This section describes `software/tracker_solver.py` as it is in this repository. A working
-solver from a student project is being integrated and will replace it; until then:
+solver by Moritz Ruffer is being integrated and will replace it; until then:
 bearings arrive and the checked-in solver runs, but the pose it produces is not correct or
 stable enough to use. Everything upstream of it is verified —
 OOTX frames pass CRC32, so the pulse decode and the axis/data/skip bit assignment are
@@ -752,12 +752,14 @@ The TS4231 bring-up sequence is a port of Triad Semiconductor's reference librar
 Released under the [MIT License](LICENSE), covering the board designs, the firmware and the
 PC software written for this project.
 
-Not covered by it: `software/triad_openvr.py` is vendored from
-[TriadSemi/triad_openvr](https://github.com/TriadSemi/triad_openvr) and remains under its
-upstream terms, and the STM32 HAL/CMSIS code under `firmware/tracker_stm32/Drivers/` is
-licensed by STMicroelectronics and Arm (see the license files in that folder).
+Not covered by it: the STM32 HAL/CMSIS code under `firmware/tracker_stm32/Drivers/` is
+licensed by STMicroelectronics and Arm (see the license files in that folder). The openvr
+backend additionally needs `triad_openvr.py` from
+[TriadSemi/triad_openvr](https://github.com/TriadSemi/triad_openvr), which is not part of
+this repository.
 
 ## Author
 
 Dustin Lehmann, Institute of Mechatronic Systems (IMES), Leibniz Universität Hannover.
+Pose estimation (integration pending): Moritz Ruffer.
 Part of the [BilboLab](https://github.com/dustin-lehmann/bilbolab) testbed.

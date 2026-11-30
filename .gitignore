@@ -51,3 +51,6 @@ Thumbs.db
 # -------------------------------------------- Third-party documents ------
 # Datasheets and vendor guides are kept locally but not redistributed.
 material/
+
+# Third-party wrapper, download it from https://github.com/TriadSemi/triad_openvr
+software/triad_openvr.py
