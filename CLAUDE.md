@@ -74,8 +74,12 @@ the dead path should be removed or revived.
   all three.
 - The STM32 and ESP32 targets are otherwise decoupled: different toolchains, no shared
   source.
-- `tracking/lighthouse_sensor`, `ootx_decoder`, `base_station` and `base_tracker` are HAL-free
-  on purpose so the host test can compile them. Keep HAL calls in `firmware.cpp`.
+- `tracking/lighthouse_sensor`, `ootx_decoder`, `base_station`, `base_tracker` and
+  `sweep_assembler` are HAL-free on purpose so the host test can compile them. Keep HAL calls
+  in `firmware.cpp`.
+- The STM32↔ESP32 link runs at **921 600 baud** (`huart1` / `LINK_BAUD`); change both or nothing
+  gets through. `MsgSweep` (0x14) is the per-cycle raw stream; the ESP32 forwards it unchanged
+  on UDP :8054 (`software/sweep_logger.py`).
 - `tracking/base_tracker.cpp` is a newer file: if CubeIDE reports undefined references to
   `BaseTracker`, refresh the project (F5).
 - The firmware pin map is **v1-board specific** and hardcoded in `firmware.cpp`. The

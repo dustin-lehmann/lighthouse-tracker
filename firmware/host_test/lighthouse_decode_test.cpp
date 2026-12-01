@@ -13,6 +13,12 @@
  *    (3000 + 500*code) / 48 us MINUS a shortening that depends on the receiver
  *    and pose (negative = stretched); sweep centered at sync + 4000 us + angle.
  *
+ *  The accepted sweeps also run through the SweepAssembler (MsgSweep blocks):
+ *  sensor 4 is captured on its own timer with a large offset (incl. a 32-bit
+ *  wrap, like TIM5 vs TIM2) and its sweeps reach the assembler one cycle late,
+ *  as when the main loop drains that sensor late. Every block is checked against
+ *  the simulated cycle (role, axis, per-diode dt).
+ *
  *  Build + run:  make -C firmware/host_test
  */
 
@@ -20,6 +26,7 @@
 #include "tracking/ootx_decoder.h"
 #include "tracking/base_station.h"
 #include "tracking/base_tracker.h"
+#include "tracking/sweep_assembler.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +35,7 @@
 #include <vector>
 
 static const double US = 100.0, CYCLE_US = 1e6 / 120.0, SLAVE_OFF_US = 410.0;
+static const uint32_t OFF5 = 0xF0001234u;   // sensor 4 timer = common timer + OFF5 (wraps)
 static const uint32_t SERIAL[2] = { 0xEA0E39C9, 0xF9AEECB4 };
 
 static double syncMaxUs(int code) { return (3000.0 + 500.0 * code) / 48.0; }
@@ -87,6 +95,11 @@ struct Result {
 	uint32_t role_changes = 0;      // role (A/B) assignment changes reported by the tracker
 	long     role_wrong_cycles = 0; // cycles where an assigned role holds the wrong serial
 	bool roles_ok = false;
+	// MsgSweep assembly
+	long accepted = 0;              // sweeps reported by the tracker (Report::sweep)
+	long block_hits = 0;            // diodes in emitted blocks
+	long blocks = 0, blocks_wrong = 0, block_dt_wrong = 0, blocks_unmatched = 0;
+	uint32_t late = 0, overflow = 0, forced = 0;
 };
 
 static Result run(const Scenario &sc, int seconds) {
@@ -101,8 +114,33 @@ static Result run(const Scenario &sc, int seconds) {
 	for (auto &d : dec) d.reset();
 	tr.reset();
 	tr.setTimebase(4, 1);   // like the hardware: sensor 4 is captured by a different timer (TIM5)
+	static SweepAssembler sa;
+	sa.reset();
+
+	// Truth per cycle for the block check: sync of the sweeping base (common ticks),
+	// role, axis, sweep center per diode (us, relative to that sync).
+	struct Truth { uint32_t t_sync; int role, axis; double dt_us[5]; };
+	std::vector<Truth> truth;
+	size_t tj = 0;
+	struct Pending { int i, role, axis; uint32_t t, dt, w; uint8_t f; };
+	std::vector<Pending> delayed, delayed_next;   // sensor-4 adds, delivered one cycle late
 
 	Result res;
+	auto drain = [&](void) {
+		SweepAssembler::Block b;
+		while (sa.pop(b)) {
+			res.blocks++;
+			int hits = 0; for (int i = 0; i < 5; i++) hits += (b.valid >> i) & 1;
+			res.block_hits += hits;
+			while (tj < truth.size() && (int32_t)(b.t_sync - truth[tj].t_sync) > (int32_t)SweepAssembler::GROUP_TICKS) tj++;
+			if (tj >= truth.size() || std::abs((int32_t)(b.t_sync - truth[tj].t_sync)) > 100) { res.blocks_unmatched++; continue; }
+			const Truth &t = truth[tj];
+			if (b.role != t.role || b.axis != t.axis) res.blocks_wrong++;
+			for (int i = 0; i < 5; i++)
+				if (((b.valid >> i) & 1) && fabs(b.dt[i] / US - t.dt_us[i]) > 0.05) res.block_dt_wrong++;
+		}
+	};
+
 	const int ncyc = 120 * seconds;
 	for (int c = 0; c < ncyc; c++) {
 		const uint32_t now_ms = (uint32_t)(c * 1000.0 / 120.0);
@@ -119,6 +157,17 @@ static Result run(const Scenario &sc, int seconds) {
 		const double t0 = 1000.0 + c * CYCLE_US;
 		const double base_t = t0 + (sweeping ? SLAVE_OFF_US : 0);
 		const double center = base_t + 4000.0 + (U(rng) - 0.5) * 1.6 / (2 * M_PI * 60.0) * 1e6;
+
+		// main loop: deliver last cycle's late sensor-4 sweeps, then close finished cycles
+		for (const Pending &d : delayed) sa.add(d.i, d.role, d.axis, d.t, d.dt, d.w, d.f);
+		delayed.swap(delayed_next); delayed_next.clear();
+		sa.poll((uint32_t)llround(t0 * US));
+		drain();
+		{
+			Truth t; t.t_sync = (uint32_t)llround(base_t * US); t.role = sweeping; t.axis = axis;
+			for (int i = 0; i < 5; i++) t.dt_us[i] = center + 30 * i - base_t;
+			truth.push_back(t);
+		}
 
 		for (int r = 0; r < 2; r++)
 			if (tr.roleSerial(r) != 0 && tr.roleSerial(r) != SERIAL[r]) res.role_wrong_cycles++;
@@ -138,12 +187,20 @@ static Result run(const Scenario &sc, int seconds) {
 				const double w = 10 + 20 * U(rng);
 				ps.push_back({ center + 30 * i - w / 2, w, 1, sweeping });
 			}
+			const uint32_t off = (i == 4) ? OFF5 : 0u;   // sensor 4: own timer
 			for (const P &p : ps) {
-				dec[i].feedEdge((uint32_t)llround(p.t * US));
-				const LighthouseSensor::Event ev = dec[i].feedEdge((uint32_t)llround((p.t + p.w) * US));
+				dec[i].feedEdge((uint32_t)llround(p.t * US) + off);
+				const LighthouseSensor::Event ev = dec[i].feedEdge((uint32_t)llround((p.t + p.w) * US) + off);
 				const uint32_t before[2] = { tr.lastDt(i, 0, ev.axis), tr.lastDt(i, 1, ev.axis) };
 				const BaseTracker::Report rp = tr.onEvent(i, ev, now_ms);
 				if (rp.role_change) res.role_changes++;
+				if (rp.sweep) {
+					res.accepted++;
+					const Pending d = { i, rp.sweep_role, rp.sweep_axis, rp.sweep_sync_t - off,
+					                    rp.sweep_dt, rp.sweep_width, (uint8_t)(1u << rp.sweep_src) };
+					if (i == 4) delayed_next.push_back(d);
+					else sa.add(d.i, d.role, d.axis, d.t, d.dt, d.w, d.f);
+				}
 				if (p.kind != 1) continue;   // syncs (0) and spurious syncs (2) are not scored
 				const bool faulty = sc.fault_s2 && i == 2;
 				if (faulty) res.sweeps_faulty++; else res.sweeps++;
@@ -159,6 +216,11 @@ static Result run(const Scenario &sc, int seconds) {
 			}
 		}
 	}
+	for (const Pending &d : delayed) sa.add(d.i, d.role, d.axis, d.t, d.dt, d.w, d.f);
+	for (const Pending &d : delayed_next) sa.add(d.i, d.role, d.axis, d.t, d.dt, d.w, d.f);
+	sa.flush();
+	drain();
+	res.late = sa.lateSweeps(); res.overflow = sa.overflows(); res.forced = sa.forcedCloses();
 	res.ootx_ok = tr.framesOk();
 	res.roles_ok = sc.single_base_room ? (tr.roleSerial(0) == SERIAL[0])
 	                                   : (tr.roleSerial(0) == SERIAL[0] && tr.roleSerial(1) == SERIAL[1]);
@@ -194,11 +256,20 @@ int main() {
 		const double used_pct  = r.sweeps ? 100.0 * r.attributed / r.sweeps : 0.0;
 		const double role_wrong_pct = 100.0 * r.role_wrong_cycles / (2.0 * 120 * 60);
 		const uint32_t max_role_changes = s.single_base_room ? 1 : 2;   // initial A and B only
+		// MsgSweep: every accepted sweep in exactly one block, nothing late or lost, and no
+		// wrong block beyond the decoder's own misattributed sweeps (each such sweep has a
+		// wrong axis/role and therefore forms its own block)
+		const bool blocks_ok = r.blocks > 0 && r.block_hits == r.accepted && r.blocks_wrong <= r.wrong &&
+		                       r.block_dt_wrong == 0 && r.blocks_unmatched == 0 &&
+		                       r.late == 0 && r.overflow == 0 && r.forced == 0;
 		const bool ok = r.attributed > 0 && wrong_pct < 0.5 && used_pct > 80.0 && r.ootx_ok > 0 && r.roles_ok &&
-		                r.role_changes <= max_role_changes && role_wrong_pct < 0.1;
+		                r.role_changes <= max_role_changes && role_wrong_pct < 0.1 && blocks_ok;
 		printf("%s  %-46s used %5.1f%%  wrong %.3f%%  ootx %3u  roles %s  role changes %u  role wrong %.2f%%  S3 used %5.1f%%\n",
 		       ok ? "PASS" : "FAIL", s.name, used_pct, wrong_pct, r.ootx_ok, r.roles_ok ? "ok" : "WRONG",
 		       r.role_changes, role_wrong_pct, r.sweeps_s3 ? 100.0 * r.used_s3 / r.sweeps_s3 : 0.0);
+		printf("      sweep blocks %ld (%.2f diodes/block)  hits %ld/%ld  wrong %ld  dt wrong %ld  unmatched %ld  late %u  overflow %u  forced %u\n",
+		       r.blocks, r.blocks ? (double)r.block_hits / r.blocks : 0.0, r.block_hits, r.accepted,
+		       r.blocks_wrong, r.block_dt_wrong, r.blocks_unmatched, r.late, r.overflow, r.forced);
 		if (!ok) failures++;
 	}
 	printf(failures ? "\n%d scenario(s) FAILED\n" : "\nall scenarios passed\n", failures);

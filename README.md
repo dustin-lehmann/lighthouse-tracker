@@ -242,7 +242,7 @@ BPW34S photodiodes                        pulse pairing,        │
                                           sync/sweep classify,  │
                                           OOTX + factory cal,   │
                                           calibrated bearings   │
-                                                                │ UART 115200
+                                                                │ UART 921600
                                                                 │ framed binary
                                                                 ▼
                                                             ESP32-S3
@@ -437,9 +437,13 @@ firmware/tracking/base_tracker.{h,cpp}   identity + calibration across ALL senso
   (per-rotor factory calibration, stored by SERIAL); role A = master, B = slave; solo
   sweeps attributed via that sensor's own OOTX serial, otherwise dropped
         ▼
-firmware/firmware.cpp                     owns 5 sensors + BaseTracker;
-                                          streams MsgAngles ~20 Hz, MsgBaseCal (new base
-                                          + every 2 s), MsgStatus 1 Hz;
+firmware/tracking/sweep_assembler.{h,cpp} groups the accepted sweeps of one V1 cycle
+  (one base, one rotor, all diodes) into one block for MsgSweep; TIM5 times mapped to TIM2
+        ▼
+firmware/firmware.cpp                     owns 5 sensors + BaseTracker + SweepAssembler;
+                                          streams MsgSweep per cycle (~120 Hz), MsgAngles
+                                          ~20 Hz, MsgBaseCal (new base + every 2 s),
+                                          MsgStatus 1 Hz;
                                           LED heartbeat (fast = ≥1 sensor watching)
 ```
 
@@ -470,6 +474,7 @@ Payloads are packed little-endian structs; the header comments carry the matchin
 | `Status` 0x11 | →host | `MsgStatus` | `<III` `<7f` `BBH` `II` | 1 Hz: base serials, flags, drop counters | yes |
 | `Angles` 0x12 | →host | `MsgAngles` | `<3I20fBBH` | 5 sensors × 2 bases × 2 rotors, calibrated (rad) | yes |
 | `BaseCal` 0x13 | →host | `MsgBaseCal` | `<IHBB10f` | one base's OOTX factory calibration (serial, fw, mode, role, phase/tilt/curve/gibphase/gibmag × 2 rotors); ESP32 forwards it as JSON `vive-tracker-basecal/1` on UDP :8052 | yes |
+| `Sweep` 0x14 | →host | `MsgSweep` | `<IIBBBB5I5HH` | one V1 cycle: sync time of the sweeping base (TIM2 ticks, 10 ns), base serial, role, axis, `valid` mask, flags, **raw** `dt` (sweep centre − own sync, ticks) and pulse width (0.1 µs) per diode, `seq`. Hit time = `t_sync + dt`; angle = `(dt − 400000)·2π·60/1e8` before calibration. ESP32 forwards the raw frame on UDP :8054 | yes |
 | `SetBaseB` 0x20 | host→ | `MsgPose` | `<7f` | base B pose in base-A frame | **no handler** |
 | `SetWorldA` 0x21 | host→ | `MsgPose` | `<7f` | base A pose in world frame | **no handler** |
 
@@ -565,9 +570,10 @@ integers on purpose. Binary telemetry carries real float32.
 An Arduino sketch. Flash with the Arduino IDE or `arduino-cli`; the only extra dependency is
 **ArduinoJson v7** from the Library Manager.
 
-It does four things:
+It does five things:
 
-1. **UART bridge.** `Serial1` on RX = IO6, TX = IO5 @ 115200 (matching the v1 board traces).
+1. **UART bridge.** `Serial1` on RX = IO6, TX = IO5 @ 921600 (matching the v1 board traces;
+   must equal `huart1` on the STM32).
    Parses the frame protocol, decodes `Status`/`Angles`/`Sample` and prints them, and
    forwards USB bytes straight back to the STM32 so a PC can inject config frames.
 2. **Survey receiver.** Joins WiFi (STA; `WIFI_SSID`/`WIFI_PASS` at the top of the `.ino`),
@@ -577,7 +583,11 @@ It does four things:
 3. **Angle forwarder.** Repackages each `MsgAngles` as `vive-tracker-angles/1` JSON and sends
    it (≤50 Hz) to **UDP :8052** on whoever last published the survey — this is what feeds the
    PC solver.
-4. **Dashboard** at `http://tracker.local/` (mDNS) or `http://<esp-ip>/`, on the built-in
+4. **Binary forwarder.** `MsgSweep`, `MsgBaseCal` and `MsgStatus` frames are copied unchanged
+   (whole frames, several per datagram, ~every 10 ms) to **UDP :8054** — the input of
+   `software/sweep_logger.py`. Sent to whoever last sent a datagram to :8051 (the survey, or
+   the logger's `--esp` hello), otherwise broadcast.
+5. **Dashboard** at `http://tracker.local/` (mDNS) or `http://<esp-ip>/`, on the built-in
    `WebServer`. `/data` is JSON (survey freshness, reported pose, base ids, drop counters),
    `/log` is plain text; the page polls both, draws a 3 × 3 m top-down map, and shows a
    level-coloured log of STM32 and ESP messages. The **WS2812b on IO12** shows how many
@@ -611,6 +621,7 @@ pip install pysurvive                      # the recommended backend
 | `survey.py` / `stream.py` | Headless one-shot survey / continuous UDP publisher. |
 | `visualize.py` | Quick matplotlib top-down sanity plot. |
 | `solve_from_angles.py` | Debug: triangulate from streamed angles, search the angle convention, print positions. |
+| `sweep_logger.py` | Records the per-cycle `MsgSweep` stream (UDP :8054): raw frames (`.bin`, replayable), one CSV row per diode hit (hit time, raw dt, width, raw + phase-corrected angle), OOTX calibration (`_basecal.json`); prints blocks/s per base+axis and `seq` gaps. |
 | `pysurvive_smoketest.py` | Confirm the pysurvive bindings receive live pose data. |
 | `pi_receiver_example.py` | Reference only — how a Raspberry Pi would consume the survey. |
 | `triad_openvr.py` | Vendored [triad_openvr](https://github.com/TriadSemi/triad_openvr) wrapper (openvr backend only). |
@@ -637,6 +648,7 @@ libsurvive **caches the lighthouse poses** in `$XDG_CONFIG_HOME/libsurvive/` and
 | 8051 | PC → all trackers (broadcast) | `vive-lighthouse-survey/1` | `base_A.in_world`, `base_B.in_A`, `tracker.in_world`, all as `{quat_wxyz, pos_xyz}` in metres |
 | 8052 | ESP32 → PC | `vive-tracker-angles/1` | `serialA`, `serialB`, `aA0/aA1/aB0/aB1[5]` (rad), `haveA`/`haveB` bitmasks |
 | 8053 | PC → network (optional) | `vive-tracker-pose/1` | the solved tracker pose |
+| 8054 | ESP32 → PC | binary frames | `MsgSweep` / `MsgBaseCal` / `MsgStatus` exactly as on the UART (see wire protocol) |
 | 8555 | browser | — | calibration app |
 | 8556 | browser | — | solver's live 3D view |
 | 80 | browser | — | ESP32 dashboard |
@@ -764,21 +776,11 @@ younger than 250 ms, with one timestamp for the whole message. That has three co
   Kalman filter one at a time or aligned with IMU samples.
 
 **What.** One V1 cycle = one base station, one rotor, one sweep over all diodes — the same shape as
-a Lighthouse V2 sweep block in the Crazyflie firmware (one base, one plane, all diodes). Draft:
-
-```c
-// host <- STM32, one per cycle (one base, one rotor). Draft, not implemented.
-struct MsgSweep {
-    uint32_t t_us;           // cycle time (master sync), µs, STM32 clock
-    uint32_t serial;         // base station serial (0 = not known yet)
-    uint8_t  role;           // 0 = A (master), 1 = B (slave)
-    uint8_t  axis;           // rotor 0/1   (V2 later: plane 0/1)
-    uint8_t  valid;          // bit i = diode i hit this cycle
-    uint8_t  flags;          // e.g. cross-check failed, calibration known
-    float    angle[5];       // phase-corrected angle per diode (rad)
-    uint16_t width[5];       // sweep pulse width per diode (0.1 µs): quality / outliers
-};                           // 42 bytes
-```
+a Lighthouse V2 sweep block in the Crazyflie firmware (one base, one plane, all diodes).
+**Implemented** as `MsgSweep` (0x14, see the wire-protocol table). Differences to the first draft:
+raw `dt` ticks instead of float angles (the host applies the full OOTX calibration and gets each
+diode's hit time `t_sync + dt` for free), `t_sync` in TIM2 ticks instead of µs, plus a `seq`
+counter. 44 B payload.
 
 **Benefits.**
 - Every measurement at its real time → per-sweep Kalman update, IMU time alignment.
@@ -789,28 +791,32 @@ struct MsgSweep {
 - Same shape as a V2 measurement (base + plane + per-diode angle + time) → PC side survives a V2 switch.
 
 **Costs / pitfalls.**
-- [ ] **UART bandwidth.** 42 B + 6 B framing = 48 B × 120 Hz = 57.6 kbit/s — half of 115 200 baud
-  before text logs. The STM32↔ESP32 link is a board trace: raise to 460 800 or 921 600 baud
-  (`huart1` in `tracker_stm32.ioc`, `Serial1.begin` in `tracker_esp32.ino`).
-- [ ] **Block assembly.** Each diode reports its sweep separately; the firmware must collect
-  "same cycle, same base, same axis" across diodes (group by role, axis and cycle timing).
-  Per-diode angles are already timer-independent (each is measured against that diode's own sync,
-  so sensor 4 on TIM5 vs. TIM2 does not matter); only the block timestamp needs one common clock.
-- [ ] **Clock for IMU fusion.** Timestamps must come from the device that also timestamps the IMU;
-  Wi-Fi arrival times jitter by milliseconds.
-- [ ] **Protocol change in all three places** (`messages.h`, ESP32 sketch, Python hosts).
-  `tracker_solver.py`, `solve_from_angles.py` and the ESP32 dashboard consume `MsgAngles` →
-  **keep `MsgAngles`**, add `MsgSweep` as a new type (e.g. `0x14`), forward it as JSON
-  (`vive-tracker-sweep/1`).
-- [ ] **Coordinate** with the IdeenExpo use: the dashboard / LED logic depends on the current messages.
+- [x] **UART bandwidth.** 44 B + 6 B framing = 50 B × 120 Hz = 60 kbit/s — more than half of
+  115 200 baud before text logs. Raised to **921 600 baud** (`huart1` in `tracker_stm32.ioc` +
+  `MX_USART1_UART_Init`, `LINK_BAUD` in `esp32/src/main.cpp`; both must match).
+- [x] **Block assembly.** `tracking/sweep_assembler` groups by role, axis and sync time (±1 ms),
+  closes a block 10 ms after its sync, drops sweeps of an already closed cycle as late. Sensor 4
+  (TIM5) is mapped to TIM2 time with an offset measured every main-loop pass; both counters run
+  freely (`TS4231::stopCapture` no longer lets HAL stop them). Covered by `firmware/host_test`
+  (TIM5 offset incl. 32-bit wrap, sensor 4 delivered one cycle late; every block checked).
+- [x] **Clock for IMU fusion.** `t_sync` is STM32 TIM2 time; a future IMU must be timestamped
+  with `TIM2->CNT` (e.g. in its data-ready interrupt).
+- [x] **Protocol change in all three places** (`messages.h`, `esp32/src/main.cpp`,
+  `software/sweep_logger.py`). `MsgAngles` is unchanged. Forwarded as raw binary frames on
+  UDP :8054 instead of JSON (exact values, little ESP32 CPU, scales to a later IMU stream).
+- [ ] **Coordinate** with the IdeenExpo use: the dashboard / LED logic depends on the current
+  messages (unchanged), but the **baud rate changed** — STM32 and ESP32 must be flashed together.
 
 **Suggested order.**
-1. [ ] Verify the reworked decoder (`firmware/host_test`) on hardware first — otherwise two changes
+1. [x] Verify the reworked decoder (`firmware/host_test`) on hardware first — otherwise two changes
    get debugged at once.
-2. [ ] Add `MsgSweep` next to `MsgAngles`, raise the baud rate, extend `firmware/host_test` with a
+2. [x] Add `MsgSweep` next to `MsgAngles`, raise the baud rate, extend `firmware/host_test` with a
    block-assembly scenario.
-3. [ ] PC logger that records sweeps → first datasets.
-4. [ ] Kalman filter / IMU fusion on per-sweep measurements.
+3. [x] PC logger that records sweeps (`software/sweep_logger.py`).
+4. [ ] Verify on hardware: ~120 blocks/s with two bases, no `seq` gaps, `txdrop`/`bindrop` 0,
+   angles from `MsgSweep` agree with `MsgAngles` at rest (status line `sweep: sent= late= ovf=`).
+5. [ ] First datasets (static noise per diode, pulse widths vs. distance).
+6. [ ] Kalman filter / IMU fusion on per-sweep measurements.
 
 ---
 
