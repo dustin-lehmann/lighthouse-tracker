@@ -13,6 +13,7 @@
  *  the comments unpack each payload directly, e.g.:
  *      MsgSample:  struct.unpack('<I3f4fBBHHBBBB', payload)
  *      MsgPose  :  struct.unpack('<7f', payload)         # w,x,y,z, tx,ty,tz
+ *      MsgSweep :  struct.unpack('<IIBBBB5I5HH', payload)
  *
  *  Created on: Jun 14, 2026
  *      Author: lehmann
@@ -33,6 +34,7 @@ enum class MsgType : uint8_t {
 	Status     = 0x11, // MsgStatus  : low-rate system info
 	Angles     = 0x12, // MsgAngles  : per-solve raw bearings (off-board solving / debug)
 	BaseCal    = 0x13, // MsgBaseCal : one base station's OOTX factory calibration
+	Sweep      = 0x14, // MsgSweep   : one V1 cycle (one base, one rotor), raw timing per diode
 	// --- config (host -> STM32) ---
 	SetBaseB   = 0x20, // MsgPose    : base B pose in base A frame
 	SetWorldA  = 0x21, // MsgPose    : base A pose in world frame (enables world output)
@@ -50,6 +52,16 @@ enum MsgFlags : uint16_t {
 	FLAG_QUAL_SHIFT   = 6,
 	FLAG_QUAL_MASK    = 3u << 6,
 	FLAG_SINGLE_DIODE = 1u << 8, // pose is a single-photodiode POSITION (quat = identity, no orientation)
+};
+
+// MsgSweep::flags. How the role of the diodes in this block was resolved (OR over
+// all diodes), plus timebase information.
+enum SweepFlags : uint8_t {
+	SWEEP_ROLE_PAIRED = 1u << 0, // role from the TDM order of a paired cycle (master/slave)
+	SWEEP_ROLE_PHASE  = 1u << 1, // solo sensor: role from the phase reference of its timebase
+	SWEEP_ROLE_SERIAL = 1u << 2, // solo sensor: role from its decoded OOTX serial
+	SWEEP_TIM5        = 1u << 3, // contains a diode captured on TIM5, mapped to TIM2 time
+	SWEEP_DUPLICATE   = 1u << 4, // a diode was hit twice in this cycle (wider pulse kept)
 };
 
 #pragma pack(push, 1)
@@ -120,6 +132,27 @@ struct MsgBaseCal {
 	float    gibmag[2];
 };
 
+// host <- STM32, one per Lighthouse V1 cycle: one base station (role), one rotor
+// (axis), all diodes that the sweep hit. Raw timing instead of angles, so the host
+// can apply the full OOTX calibration and knows when each diode was hit:
+//     t_hit[i] = t_sync + dt[i]                       (ticks of 10 ns, TIM2 time)
+//     angle[i] = (dt[i] - 400000) * 2*pi*60 / 1e8      (rad, before calibration)
+// dt[i] is measured against diode i's own detection of the sync, so the angle does
+// not depend on the timebase; t_sync is the sync of the SWEEPING base (master or
+// slave) as seen by the first diode of the block, converted to TIM2 time. It wraps
+// every 2^32 ticks (42.9 s) -> unwrap on the host. '<IIBBBB5I5HH'
+struct MsgSweep {
+	uint32_t t_sync;    // sync start of the sweeping base, TIM2 ticks (10 ns)
+	uint32_t serial;    // OOTX serial of that base (0 = not known yet)
+	uint8_t  role;      // 0 = A (master), 1 = B (slave)
+	uint8_t  axis;      // rotor 0 / 1
+	uint8_t  valid;     // bit i = diode i hit in this cycle
+	uint8_t  flags;     // SweepFlags
+	uint32_t dt[5];     // sweep pulse CENTER - own sync start (ticks), 0 if not valid
+	uint16_t width[5];  // sweep pulse width (0.1 us), 0 if not valid
+	uint16_t seq;       // block counter, +1 per sent block (gaps = lost on the link)
+};
+
 #pragma pack(pop)
 
 #ifdef __cplusplus
@@ -128,6 +161,7 @@ static_assert(sizeof(MsgSample) == 42, "MsgSample must be packed to 42 bytes");
 static_assert(sizeof(MsgStatus) == 52, "MsgStatus must be packed to 52 bytes");
 static_assert(sizeof(MsgAngles) == 96, "MsgAngles must be packed to 96 bytes");
 static_assert(sizeof(MsgBaseCal) == 48, "MsgBaseCal must be packed to 48 bytes");
+static_assert(sizeof(MsgSweep) == 44, "MsgSweep must be packed to 44 bytes");
 #endif
 
 #endif /* FIRMWARE_COMMUNICATION_MESSAGES_H_ */

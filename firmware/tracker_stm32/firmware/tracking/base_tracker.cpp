@@ -225,12 +225,15 @@ BaseTracker::Report BaseTracker::onEvent(int sensor, const LighthouseSensor::Eve
 		const uint32_t sync_t = ev.t_start + ev.width_ticks / 2 - ev.dt_ticks;
 		const int pr = phaseRole(sensor, sync_t, now_ms);
 		int role;
+		uint8_t src;
 		if (ev.role == LighthouseSensor::Role::Master || ev.role == LighthouseSensor::Role::Slave) {
 			role = (ev.role == LighthouseSensor::Role::Master) ? 0 : 1;
+			src = 0;
 			if (!trusted_[sensor] || (pr >= 0 && pr != role)) { phase_mismatch_++; return rep; }
 		} else if (pr >= 0) {
 			// Solo sensor with a fresh reference: identity from timing, immediately.
 			role = pr;
+			src = 1;
 			const uint32_t sn = solo_serial_[sensor];
 			if (sn != 0 && sn == role_serial_[1 - role]) {   // it still believes it sees the other base
 				ootx_[sensor][2].reset();
@@ -241,11 +244,20 @@ BaseTracker::Report BaseTracker::onEvent(int sensor, const LighthouseSensor::Eve
 			if (sn != 0 && sn == role_serial_[0])      role = 0;
 			else if (sn != 0 && sn == role_serial_[1]) role = 1;
 			else { dropped_solo_++; return rep; }    // identity unknown -> never guess
+			src = 2;
 		}
 		Meas &m = meas_[sensor][role][ev.axis & 1];
 		m.dt = ev.dt_ticks;
 		m.ms = now_ms;
 		m.valid = true;
+
+		rep.sweep        = true;
+		rep.sweep_role   = (uint8_t)role;
+		rep.sweep_axis   = (uint8_t)(ev.axis & 1);
+		rep.sweep_src    = src;
+		rep.sweep_sync_t = sync_t;
+		rep.sweep_dt     = ev.dt_ticks;
+		rep.sweep_width  = ev.width_ticks;
 	}
 	return rep;
 }

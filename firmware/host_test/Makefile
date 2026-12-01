@@ -5,7 +5,8 @@ SRCS    := lighthouse_decode_test.cpp \
            $(SRC_DIR)/tracking/lighthouse_sensor.cpp \
            $(SRC_DIR)/tracking/ootx_decoder.cpp \
            $(SRC_DIR)/tracking/base_station.cpp \
-           $(SRC_DIR)/tracking/base_tracker.cpp
+           $(SRC_DIR)/tracking/base_tracker.cpp \
+           $(SRC_DIR)/tracking/sweep_assembler.cpp
 CXXFLAGS ?= -std=gnu++14 -O2 -Wall -Wextra
 
 run: lighthouse_decode_test

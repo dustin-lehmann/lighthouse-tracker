@@ -12,6 +12,7 @@
  *      cycles, OOTX serial in single-base cycles), decodes OOTX on every sensor,
  *      computes phase-corrected sweep angles per sensor/base,
  *    - streams the raw per-sensor bearings (MsgAngles) for the host solver,
+ *    - streams every V1 cycle with raw per-diode timing (MsgSweep, ~120/s),
  *    - streams each base's OOTX factory calibration (MsgBaseCal) for the host,
  *    - emits a 1 Hz status (MsgStatus + text) and blinks the LED heartbeat.
  *
@@ -33,6 +34,7 @@
 #include "tracking/ootx_decoder.h"
 #include "tracking/base_station.h"
 #include "tracking/base_tracker.h"
+#include "tracking/sweep_assembler.h"
 #include "communication/uart_communication.h"
 
 // Peripheral handles owned by main.c (C linkage, file-scope globals there).
@@ -48,6 +50,47 @@ static TS4231 sensors[NUM_SENSORS];
 static LighthouseSensor decoders[NUM_SENSORS];
 static BaseTracker tracker;     // base identity + OOTX calibration across all sensors
 static UART_communication comm;
+static SweepAssembler assembler; // groups the diodes of one V1 cycle into one MsgSweep
+
+// ---- Common timebase for MsgSweep -------------------------------------------
+// Sensors 0-3 are captured on TIM2, sensor 4 on TIM5. Both are 32-bit counters on
+// the same 100 MHz APB1 timer clock, so TIM5 = TIM2 + constant offset. The offset
+// is re-measured every main-loop pass (three register reads); both counters are
+// started at boot and never stopped (see TS4231::stopCapture).
+static uint32_t tim5_off = 0;   // TIM5 - TIM2
+
+static uint32_t measureTim5Offset() {
+	__disable_irq();
+	const uint32_t a = htim2.Instance->CNT;
+	const uint32_t b = htim5.Instance->CNT;
+	const uint32_t c = htim2.Instance->CNT;
+	__enable_irq();
+	return b - (a + (c - a) / 2);    // TIM2 at the moment TIM5 was read
+}
+
+static uint16_t sweep_seq = 0;      // MsgSweep::seq
+static uint32_t sweeps_sent = 0;
+
+// Send every finished cycle block as MsgSweep.
+static void sendSweeps() {
+	SweepAssembler::Block b;
+	while (assembler.pop(b)) {
+		MsgSweep m;
+		m.t_sync = b.t_sync;
+		m.serial = tracker.roleSerial(b.role);
+		m.role   = b.role;
+		m.axis   = b.axis;
+		m.valid  = b.valid;
+		m.flags  = b.flags;
+		for (int i = 0; i < 5; i++) {
+			m.dt[i]    = ((b.valid >> i) & 1) ? b.dt[i] : 0;
+			m.width[i] = ((b.valid >> i) & 1) ? b.width[i] : 0;
+		}
+		m.seq = sweep_seq++;
+		comm.send(MsgType::Sweep, &m, sizeof(m));
+		sweeps_sent++;
+	}
+}
 
 // Calibrated sweep angle in millidegrees (0 if no recent measurement), for the text status.
 static long angle_mdeg(int sensor, int role, int axis, uint32_t now) {
@@ -152,6 +195,13 @@ void firmware() {
 		tracker.setTimebase(i, sensor_cfg[i].htim == &htim5 ? 1 : 0);
 		comm.initf("  sensor %d: %s", i, kPinNames[i]);
 	}
+	// Free-running common timebase (the TS4231 driver only enables a counter once a
+	// sensor on it starts capturing).
+	__HAL_TIM_ENABLE(&htim2);
+	__HAL_TIM_ENABLE(&htim5);
+	tim5_off = measureTim5Offset();
+	assembler.reset();
+	comm.initf("timebase: TIM5 - TIM2 = %lu ticks", (unsigned long)tim5_off);
 	comm.initf("init done; waiting for Lighthouse light...");
 	comm.initf("==============================================");
 
@@ -170,6 +220,7 @@ void firmware() {
 
 	while (1) {
 		int watching = 0;
+		tim5_off = measureTim5Offset();
 
 		for (int i = 0; i < NUM_SENSORS; i++) {
 			sensors[i].poll(); // non-blocking bring-up / retry
@@ -217,6 +268,16 @@ void firmware() {
 								comm.tracef("S0 SWEEP w=%luus (dropped: no sync ref / check failed / warm-up)",
 								            (unsigned long)(ev.width_ticks / 100));
 						}
+					}
+
+					// Accepted sweep -> its cycle block (sync time mapped to TIM2 time).
+					if (rep.sweep) {
+						const bool on_tim5 = sensor_cfg[i].htim == &htim5;
+						uint8_t f = (uint8_t)(1u << rep.sweep_src);   // SWEEP_ROLE_PAIRED/PHASE/SERIAL
+						if (on_tim5) f |= SWEEP_TIM5;
+						assembler.add(i, rep.sweep_role, rep.sweep_axis,
+						              rep.sweep_sync_t - (on_tim5 ? tim5_off : 0u),
+						              rep.sweep_dt, rep.sweep_width, f);
 					}
 
 					if (rep.role_change)
@@ -267,6 +328,10 @@ void firmware() {
 		}
 
 		heartbeat(watching > 0);
+
+		// ---- per-cycle sweep blocks (MsgSweep) ----
+		assembler.poll(htim2.Instance->CNT);
+		sendSweeps();
 
 		const uint32_t now = HAL_GetTick();
 
@@ -337,6 +402,11 @@ void firmware() {
 			comm.statusf("ang S0 | A ax0=%ldmd ax1=%ldmd | B ax0=%ldmd ax1=%ldmd",
 				angle_mdeg(0, 0, 0, now), angle_mdeg(0, 0, 1, now),
 				angle_mdeg(0, 1, 0, now), angle_mdeg(0, 1, 1, now));
+
+			comm.statusf("sweep: sent=%lu late=%lu ovf=%lu forced=%lu tim5off=%lu",
+				(unsigned long)sweeps_sent, (unsigned long)assembler.lateSweeps(),
+				(unsigned long)assembler.overflows(), (unsigned long)assembler.forcedCloses(),
+				(unsigned long)tim5_off);
 
 			comm.statusf("ootx: ok=%lu crcerr=%lu bases=%d A=%08lX%s B=%08lX%s soloDrop=%lu phMis=%lu vRej=%lu",
 				(unsigned long)tracker.framesOk(), (unsigned long)tracker.framesBad(), tracker.numBases(),

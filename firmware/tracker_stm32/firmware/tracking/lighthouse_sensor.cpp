@@ -114,6 +114,7 @@ void LighthouseSensor::scoreSoloSweep() {
 }
 
 LighthouseSensor::Event LighthouseSensor::feedEdge(uint32_t t) {
+	// assumes no edge so need to identify if gap or pulse
 	Event ev;
 
 	if (!have_prev_) {       // first edge: just anchor the timeline

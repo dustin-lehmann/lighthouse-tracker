@@ -313,6 +313,10 @@ void TS4231::startCapture() {
 
 void TS4231::stopCapture() {
 	HAL_TIM_IC_Stop_IT(config.htim, config.channel);
+	// HAL stops the COUNTER once the last channel of this timer is stopped. The
+	// counters are the free-running timebase (MsgSweep maps TIM5 to TIM2 time with
+	// a fixed offset), so keep them running.
+	__HAL_TIM_ENABLE(config.htim);
 	capturing_ = false;
 }
 

@@ -61,6 +61,15 @@ public:
 		uint8_t  chan       = 0;       // 0 master, 1 slave, 2 solo
 		uint32_t serial     = 0;
 		const OOTXDecoder *decoder = nullptr;  // valid for this call only
+		// Sweep accepted by this event (its role is resolved). Ticks in THIS sensor's
+		// timebase; the caller maps sweep_sync_t to a common clock if needed.
+		bool     sweep        = false;
+		uint8_t  sweep_role   = 0;     // 0 = A (master), 1 = B (slave)
+		uint8_t  sweep_axis   = 0;     // rotor 0/1
+		uint8_t  sweep_src    = 0;     // role from: 0 paired TDM order, 1 phase reference, 2 solo serial
+		uint32_t sweep_sync_t = 0;     // start of the sync this sweep was measured against
+		uint32_t sweep_dt     = 0;     // sweep center - sync start
+		uint32_t sweep_width  = 0;     // sweep pulse width
 	};
 
 	void   reset();
