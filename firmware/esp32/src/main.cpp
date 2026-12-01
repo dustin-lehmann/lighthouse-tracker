@@ -19,6 +19,11 @@
  *    scrollable log of STM32 (DBG/INIT/STATUS) + ESP internal messages.
  *    Needs the ArduinoJson library (Library Manager: "ArduinoJson", v7).
  *  - Tracking quality shown on the WS2812b RGB LED (IO12).
+ *  - Binary stream: MsgSweep (one per V1 cycle, ~120/s) plus MsgBaseCal and
+ *    MsgStatus are forwarded UNCHANGED as raw frames over UDP to SWEEP_PORT
+ *    (several frames per datagram, ~every 10 ms) -- see software/sweep_logger.py.
+ *    A PC registers itself by sending any datagram to SURVEY_PORT; until then the
+ *    stream is broadcast.
  *
  *  Frame: 0xAA 0x55 | type | len_lo len_hi | payload | crc8(poly 0x07 over type..payload)
  *  (Must match firmware/communication/messages.h)
@@ -40,6 +45,7 @@ static const char *WIFI_PASS = "MEjaqECc";
 static const char *MDNS_HOST = "tracker";         // dashboard at http://tracker.local/
 static const uint16_t SURVEY_PORT = 8051;         // must match viz_config.yaml network.port
 static const uint16_t ANGLES_PORT = 8052;         // raw bearings forwarded here (PC solver listens)
+static const uint16_t SWEEP_PORT  = 8054;         // binary frames (MsgSweep/BaseCal/Status) for the logger
 static const float TESTBED_M = 3.0f;              // map extent (square, metres)
 static WiFiUDP g_udp;
 static bool g_udpReady = false;
@@ -48,7 +54,7 @@ static uint8_t g_udpBuf[1024];
 
 static const int UART_RX_PIN = 6;   // <- STM32 USART1 TX (PA9)
 static const int UART_TX_PIN = 5;   // -> STM32 USART1 RX (PA10)
-static const uint32_t LINK_BAUD = 115200, USB_BAUD = 115200;
+static const uint32_t LINK_BAUD = 921600, USB_BAUD = 115200;   // link: must match STM32 USART1
 
 static const int RGB_PIN  = 12;     // WS2812b data
 static const uint8_t RGB_MAX = 40;  // brightness cap (WS2812b at full is blinding)
@@ -56,7 +62,7 @@ static const uint32_t SMP_PRINT_MS = 1000; // terminal Sample print throttle (0 
 
 enum : uint8_t {
   MSG_DEBUG = 0x01, MSG_INIT = 0x02, MSG_LOGSTATUS = 0x03,
-  MSG_SAMPLE = 0x10, MSG_STATUS = 0x11, MSG_ANGLES = 0x12, MSG_BASECAL = 0x13,
+  MSG_SAMPLE = 0x10, MSG_STATUS = 0x11, MSG_ANGLES = 0x12, MSG_BASECAL = 0x13, MSG_SWEEP = 0x14,
   MSG_SET_BASEB = 0x20, MSG_SET_WORLDA = 0x21,
 };
 static const uint8_t FRAME_SYNC0 = 0xAA, FRAME_SYNC1 = 0x55;
@@ -84,6 +90,11 @@ struct MsgBaseCal {
   uint32_t serial; uint16_t fw_version; uint8_t mode, role;   // role 0=A 1=B 0xFF=none
   float phase[2], tilt[2], curve[2], gibphase[2], gibmag[2];
 };
+// One V1 cycle: one base (role), one rotor (axis), raw timing per diode (mirrors MsgSweep, 44 B).
+struct MsgSweep {
+  uint32_t t_sync, serial; uint8_t role, axis, valid, flags;
+  uint32_t dt[5]; uint16_t width[5]; uint16_t seq;
+};
 #pragma pack(pop)
 
 // Keep these mirrors locked to tracker_stm32/firmware/communication/messages.h.
@@ -91,6 +102,7 @@ static_assert(sizeof(MsgSample) == 42, "MsgSample wire layout mismatch");
 static_assert(sizeof(MsgStatus) == 52, "MsgStatus wire layout mismatch");
 static_assert(sizeof(MsgAngles) == 96, "MsgAngles wire layout mismatch");
 static_assert(sizeof(MsgBaseCal) == 48, "MsgBaseCal wire layout mismatch");
+static_assert(sizeof(MsgSweep) == 44, "MsgSweep wire layout mismatch");
 
 static const size_t MAX_PAYLOAD = 256;
 enum PState { WAIT0, WAIT1, GTYPE, GLEN0, GLEN1, GPAY, GCRC };
@@ -114,6 +126,26 @@ static IPAddress g_pcIP; static bool g_havePC = false;   // captured from the su
 static uint32_t g_surveyCount = 0, g_lastSurveyMs = 0;
 static float g_lastA_q[4], g_lastA_t[3], g_lastB_q[4], g_lastB_t[3];
 static bool g_haveB = false;
+
+// Binary frame ring (UART event task -> loop -> UDP). Holds WHOLE frames only:
+// the producer publishes the head after a complete frame, so the consumer never
+// sees a partial one. Single producer / single consumer, possibly on two cores.
+static uint8_t g_bin[4096];
+static volatile uint16_t g_binHead = 0, g_binTail = 0;
+static volatile uint32_t g_binDropped = 0, g_sweepCount = 0;
+static void binPushFrame(uint8_t type, const uint8_t *pay, uint16_t len, uint8_t crc) {
+  const uint16_t N = sizeof(g_bin), need = (uint16_t)(len + 6);
+  const uint16_t head = g_binHead, tail = g_binTail;
+  const uint16_t freeB = (uint16_t)((tail + N - head - 1) % N);
+  if (need > freeB) { g_binDropped++; return; }
+  const uint8_t hdr[5] = { 0xAA, 0x55, type, (uint8_t)(len & 0xFF), (uint8_t)(len >> 8) };
+  uint16_t h = head;
+  for (int i = 0; i < 5; i++) { g_bin[h] = hdr[i]; h = (uint16_t)((h + 1) % N); }
+  for (uint16_t i = 0; i < len; i++) { g_bin[h] = pay[i]; h = (uint16_t)((h + 1) % N); }
+  g_bin[h] = crc; h = (uint16_t)((h + 1) % N);
+  __sync_synchronize();              // frame bytes visible before the new head
+  g_binHead = h;
+}
 
 // Text-log ring buffer: the RX callback (small stack) must NOT printf, so it
 // queues text bytes here and loop() drains them.
@@ -279,6 +311,33 @@ static void forwardBaseCal() {
   }
 }
 
+// Forward the binary frame ring to the PC (SWEEP_PORT): whole frames, up to
+// ~1400 B per datagram, at least every 10 ms while data is pending.
+static void forwardBinary() {
+  static uint32_t lastMs = 0;
+  static uint8_t pkt[1400];
+  const uint16_t N = sizeof(g_bin);
+  if (!g_udpReady || WiFi.status() != WL_CONNECTED) { g_binTail = g_binHead; return; }  // no link: drop
+  const uint16_t head = g_binHead;
+  __sync_synchronize();
+  const uint16_t avail = (uint16_t)((head + N - g_binTail) % N);
+  if (avail == 0 || (avail < 1000 && millis() - lastMs < 10)) return;
+  uint16_t t = g_binTail, n = 0;
+  while (t != head) {                               // copy whole frames only
+    const uint16_t flen = (uint16_t)(g_bin[(t + 3) % N] | (g_bin[(t + 4) % N] << 8)) + 6;
+    if (n + flen > sizeof(pkt)) break;
+    for (uint16_t i = 0; i < flen; i++) pkt[n++] = g_bin[(t + i) % N];
+    t = (uint16_t)((t + flen) % N);
+  }
+  g_binTail = t;
+  lastMs = millis();
+  if (n == 0) return;
+  IPAddress dst = g_havePC ? g_pcIP : IPAddress(255, 255, 255, 255);
+  g_udp.beginPacket(dst, SWEEP_PORT);
+  g_udp.write(pkt, n);
+  g_udp.endPacket();
+}
+
 // Bring UDP + the web server up when WiFi connects, drop them when the link is
 // lost, and nudge a reconnect periodically. Non-blocking; auto-reconnect does the rest.
 static void wifiTick() {
@@ -317,11 +376,16 @@ static void handleFrame() {
     memcpy(&g_sample, fPay, fLen);
     g_haveSample = true; g_lastSampleMs = millis(); g_sampleSeq++;
   } else if (fType == MSG_STATUS && fLen == sizeof(MsgStatus)) {
+    binPushFrame(fType, fPay, fLen, fCrc);
     memcpy(&g_status, fPay, sizeof(g_status));
     g_haveStatus = true; g_lastStatusMs = millis(); g_statusSeq++;
   } else if (fType == MSG_ANGLES && fLen == sizeof(MsgAngles)) {
     memcpy(&g_angles, fPay, sizeof(g_angles)); g_anglesSeq++; g_lastAnglesMs = millis();
+  } else if (fType == MSG_SWEEP && fLen == sizeof(MsgSweep)) {
+    g_sweepCount++;
+    binPushFrame(fType, fPay, fLen, fCrc);
   } else if (fType == MSG_BASECAL && fLen == sizeof(MsgBaseCal)) {
+    binPushFrame(fType, fPay, fLen, fCrc);
     uint32_t sn; memcpy(&sn, fPay, sizeof(sn));
     int k = 0;                                        // same serial, else first empty, else slot 0
     for (int i = 0; i < CAL_SLOTS; i++) { if (g_cal[i].serial == sn) { k = i; break; } if (g_cal[i].serial == 0) { k = i; break; } }
@@ -358,10 +422,15 @@ static void flushOutput() {
   if (g_statusSeq != lastStatusSeq) {
     lastStatusSeq = g_statusSeq;
     MsgStatus st = g_status; // snapshot
-    char b[160];
-    snprintf(b, sizeof(b), "[STAT] A=%08lX B=%08lX conv=%u flags=0x%02X edrop=%lu txdrop=%lu up=%lus\n",
+    static uint32_t lastSweeps = 0, lastSweepMs = 0;
+    const uint32_t sw = g_sweepCount, ms = millis();
+    const unsigned long rate = (ms > lastSweepMs) ? (unsigned long)((sw - lastSweeps) * 1000UL / (ms - lastSweepMs)) : 0;
+    lastSweeps = sw; lastSweepMs = ms;
+    char b[200];
+    snprintf(b, sizeof(b), "[STAT] A=%08lX B=%08lX conv=%u flags=0x%02X edrop=%lu txdrop=%lu up=%lus sweeps=%lu/s bindrop=%lu\n",
       (unsigned long)st.baseA_id, (unsigned long)st.baseB_id, st.convention, st.flags,
-      (unsigned long)st.edge_drops, (unsigned long)st.tx_drops, (unsigned long)(st.uptime_ms / 1000));
+      (unsigned long)st.edge_drops, (unsigned long)st.tx_drops, (unsigned long)(st.uptime_ms / 1000),
+      rate, (unsigned long)g_binDropped);
     emit(b);
   }
 }
@@ -695,6 +764,7 @@ void setup() {
   Serial.printf(" link Serial1 RX=IO%d TX=IO%d @%lu 8N1 (event-driven); USB host->STM32 passthrough on\n",
                 UART_RX_PIN, UART_TX_PIN, LINK_BAUD);
   Serial.printf(" WiFi STA \"%s\" -> survey UDP :%u -> SetWorldA/SetBaseB; dashboard http://%s.local/\n", WIFI_SSID, SURVEY_PORT, MDNS_HOST);
+  Serial.printf(" binary frames (MsgSweep/BaseCal/Status) -> UDP :%u\n", SWEEP_PORT);
   Serial.printf(" RGB IO%d: diodes seeing BOTH bases -> blue=idle red=0 orange=1 yellow=2 green=3+\n", RGB_PIN);
 }
 
@@ -707,6 +777,7 @@ void loop() {
   pollSurvey();           // network survey -> SetWorldA/SetBaseB -> STM32
   forwardAngles();        // raw bearings -> PC solver (UDP)
   forwardBaseCal();       // OOTX factory calibration -> PC solver (UDP)
+  forwardBinary();        // MsgSweep/BaseCal/Status raw frames -> logger (UDP)
   g_http.handleClient();  // serve the dashboard
 
   static uint32_t lastLed = 0;
